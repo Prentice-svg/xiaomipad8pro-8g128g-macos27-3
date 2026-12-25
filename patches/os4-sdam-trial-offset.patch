@@ -1,0 +1,13 @@
+diff --git a/boards/piano/board.toml b/boards/piano/board.toml
+index cfda7bb3..82ff4502 100644
+--- a/boards/piano/board.toml
++++ b/boards/piano/board.toml
+@@ -1012,7 +1012,7 @@ mailbox_base = 0x9cb00000
+ sdam_ppid = 0x071
+ sdam_offset = 0x50
+ sdam_stage_offset = 0x4b
+-sdam_trial_offset = 0x7d
++sdam_trial_offset = 0x45
+ sdam_of_suffix = "pmic@0/nvram@7100"
+ sdam_header_offset = 0x44
+ sdam_header_value = 0x04

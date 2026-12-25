@@ -1,0 +1,15 @@
+diff --git a/boards/piano/board.toml b/boards/piano/board.toml
+index cfda7bb3..82ff4502 100644
+--- a/boards/piano/board.toml
++++ b/boards/piano/board.toml
+@@ -742,8 +742,8 @@ rails = [["ldoi1", 8, 1, 1096], ["ldob6", 1, 6, 1800], ["ldob7", 1, 7, 2800],
+ # Same SM8750/Adreno830 memory model as the base; piano's 3200x2136@120 panel needs ~3281 MB/s
+ # scanout bandwidth (2x margin = 6562 MB/s -> DDR level 5 = 6671 MB/s, matching A830IdleScanoutLevel).
+ memory = "paged"
+-mapped_cap_mib = 0
+-render_reserve_mib = 1536
++mapped_cap_mib = 4096
++render_reserve_mib = 768
+ idle_mode = 2
+ idle_ddr_level = 5
+ 

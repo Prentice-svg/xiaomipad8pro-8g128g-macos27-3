@@ -65,6 +65,15 @@ git apply /mnt/d/Dev/MIPAD8/xiaomipad8pro-8g128g-macos27-3/patches/v1.3.1-fix-sd
 
 # 2. 解除 128GB UFS 最小扇区限制并加入 128GB 预设 (30830592 扇区)
 git apply /mnt/d/Dev/MIPAD8/xiaomipad8pro-8g128g-macos27-3/patches/installer-128g-layout.patch
+
+# 3. 修复 OS4.0.6.0 热重启清零 SDAM2 0x7d..0x7e 的问题（改用持久保留的 0x45..0x46）
+git apply /mnt/d/Dev/MIPAD8/xiaomipad8pro-8g128g-macos27-3/patches/os4-sdam-trial-offset.patch
+
+# 4. (推荐) 8GB 机型 GPU 内存预算调优 (cap 4096 MiB / reserve 768 MiB)
+git apply /mnt/d/Dev/MIPAD8/xiaomipad8pro-8g128g-macos27-3/patches/gpu-8gb-memory-tuning.patch
+
+# 5. (推荐) 抑制瞬态 UCSI 命令完成导致的 fresh 0 <-> fresh 1 刷屏抖动
+git apply /mnt/d/Dev/MIPAD8/xiaomipad8pro-8g128g-macos27-3/patches/fix-ucsi-transient-notify-flap.patch
 ```
 
 > **注意**：`patches/board-piano-slot-a-vm-bootsys.patch` 仅用于安装阶段创建独立板型 `boards/piano-128-a`，**不要**直接覆盖 `boards/piano/board.toml`，以免破坏构建缓存键与板型签名。

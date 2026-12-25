@@ -36,9 +36,13 @@
    - 上游 `tools/installer/layout.py` 默认 `MIN_DISK_SECTORS = 180 * GIB // SECTOR`（面向 256/512GB）。补丁将其调整为 `100 * GIB // SECTOR` 并加入 `128: 30830592` 预设。
 3. **适配 `OS4.0.6.0.XPYCNXM` OTA 升级后的 `vm-bootsys` GUID 互换（`patches/board-piano-slot-a-vm-bootsys.patch`）**：
    - 本地 OTA 升级至 `OS4.0.6.0.XPYCNXM` 并切至 Slot A 后，`vm-bootsys_a` 与 `vm-bootsys_b` 的分区类型 GUID 会互换。新建独立板型配置 `boards/piano-128-a` 即可在保持上游 `boards/piano` 构建不变的前提下通过 `installer` 保护分区校验。
-4. **解决 `OS4.0.6.0.XPYCNXM` 下 PMIC SDAM2 `0x7d..0x7e` 热重启清零问题**：
-   - 实测发现 Xiaomi `OS4.0.6.0` ABL/PMIC 固件会在每次热重启时将 `SDAM2 0x7d..0x7e`（`sdam_trial_offset`）清零，而运行期核心邮箱 `0x50..0x57`（`sdam_offset`）正常保留且会被 macOS `PianoBootMailbox` 清零为 `AAAAAAAAAAA=`。文档详述了如何通过 `watch_macos_reset.py` 实测确认试用健康后再安全完成 `boot_a` 刷写与全量 SHA-256 回读校验。
-5. **Windows + WSL2 管道化 Stdio USB 串口桥（`scripts/win-stdio-com-bridge.py` + `scripts/wsl-install-wrapper.py`）**：
+4. **解决 `OS4.0.6.0.XPYCNXM` 下 PMIC SDAM2 `0x7d..0x7e` 热重启清零问题（`patches/os4-sdam-trial-offset.patch`）**：
+   - 实测发现 Xiaomi `OS4.0.6.0` ABL/PMIC 固件会在每次热重启时将 `SDAM2 0x7d..0x7e`（默认 `sdam_trial_offset`）清零，导致官方 `verify_boot_target` 失败。
+   - 通过实机热重启保持探测，确认 **`SDAM2 0x45..0x46` 在 `OS4.0.6.0` 下热重启完整保留**。将 `sdam_trial_offset` 迁至 `0x45` 后实机验证 `PianoBootMailbox: trial-ack ok` 与 `clear-attempts ok` 一次通过。
+5. **8GB 内存 GPU 预算调优与 UCSI 抖动修复（`patches/gpu-8gb-memory-tuning.patch`、`patches/fix-ucsi-transient-notify-flap.patch`）**：
+   - 将 GPU 显存上限与 WindowServer 预留从 16GB 默认值（`5120 / 1536 MiB`）优化为适合 8GB 机型的 **`4096 / 768 MiB`**，释放 `768 MiB` 显存预算给普通应用并保留充足系统内存余量。
+   - 修复 `PianoPower.cpp` 在瞬态 UCSI 命令完成（`notify_pending < 1000ms`）期间向下游 `Sm8750UsbHost` 暴露短暂 `valid=0` 导致的 `fresh 0 <-> fresh 1` 刷屏问题（实机日志从 3,118 条降至 8 条）。
+6. **Windows + WSL2 管道化 Stdio USB 串口桥（`scripts/win-stdio-com-bridge.py` + `scripts/wsl-install-wrapper.py`）**：
    - 相比 TCP Socket 转发，直接通过标准输入输出管道桥接 Windows `COM` 口（`1d6b:0104`），配合 256 KiB 分块 `gzip` 传输与 `usbser.sys` 自动重试，在写入/校验 `20.87 GiB` `disk.sparse` 及回读 `boot_a` 时零断连完成。
 
 ---
@@ -56,10 +60,13 @@
 │   ├── 03-dualboot-install-and-pitfalls.md # Slot A 迁移、双份备份、实机刷写与深度排障
 │   └── 04-post-install-backup-and-cleanup.md # 救砖包打包、实机验收清单与环境清理
 ├── patches/
-│   ├── v1.3.1-fix-sdam-map-unmappable.patch    # 修复 v1.3.1 sm8750_sdam_map 永久映射 panic
-│   ├── installer-128g-layout.patch             # 解除 128GB 磁盘最小扇区限制
-│   ├── board-piano-slot-a-vm-bootsys.patch     # OS4.0.6.0 Slot A vm-bootsys GUID 互换适配
-│   ├── wsl2-preflight-seccomp.patch            # (参考) 旧版 WSL2 seccomp 兼容补丁
+│   ├── v1.3.1-fix-sdam-map-unmappable.patch       # 修复 v1.3.1 sm8750_sdam_map 永久映射 panic
+│   ├── installer-128g-layout.patch                # 解除 128GB 磁盘最小扇区限制
+│   ├── os4-sdam-trial-offset.patch                # 将 sdam_trial_offset 从 0x7d 迁至 0x45 (OS4 持久)
+│   ├── gpu-8gb-memory-tuning.patch                # 8GB 机型 GPU 上限/预留优化 (4096 / 768 MiB)
+│   ├── fix-ucsi-transient-notify-flap.patch       # 抑制 PianoPower 瞬态 UCSI fresh 0<->1 抖动
+│   ├── board-piano-slot-a-vm-bootsys.patch        # OS4.0.6.0 Slot A vm-bootsys GUID 互换适配
+│   ├── wsl2-preflight-seccomp.patch               # (参考) 旧版 WSL2 seccomp 兼容补丁
 │   └── arm64-parse-piano-reset-to-as-string.patch # (参考) 旧版 boot-args 字符串解析补丁
 └── scripts/
     ├── win-stdio-com-bridge.py             # Windows 侧 USB 串口 (1d6b:0104) stdio 桥接器

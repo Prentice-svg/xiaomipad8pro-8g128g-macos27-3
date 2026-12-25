@@ -71,10 +71,7 @@ patch -p1 < /mnt/d/Dev/MIPAD8/xiaomipad8pro-8g128g-macos27-3/patches/board-piano
 `tools/installer/main.py` 在 `keep_android_linux=False` 时会校验 `keep or not self.args.execute`。运行 `resume` 时**只传 `--erase-android`，不要传 `--execute`**。
 
 ### 故障 C：`RAM UEFI trial did not clear the PMIC SDAM2 guard counters and acknowledge the trial`
-- **实机现象**：macOS 27.3 已成功从 UFS 启动，USB 串口 `1209:0001` 枚举正常且 `watch_macos_reset.py` 稳定运行超过 110 秒，`SDAM_B64`（`0x50..0x57`）已被清零为 `AAAAAAAAAAA=`，但 `TRIAL_B64`（`0x7d..0x7e`）读取为 `AAA=`。
-- **根因验证**：通过 `installer-device clear-boot-state 23` 写入后立即 `reboot-bootloader`（不进 macOS）再次读取，确认 **Xiaomi `OS4.0.6.0.XPYCNXM` 固件会在每次热重启时自动将 `SDAM2 0x7d..0x7e` 归零**，而 `0x50..0x57`（Stage 0 运行期守卫邮箱）在重启后正常保持。
-- **安全处置**：
-  1. 首先必须通过 `watch_macos_reset.py --min-uptime 110` 实测确认 macOS 27.3 确实能从硬盘正常启动、USB 串口稳定在线并清除了 `0x50..0x57`（`SDAM_B64=AAAAAAAAAAA=`），且 `macos_esp` 已恢复干净的 `unixnu.toml`。
-  2. 核对 `boot-target.img` 大小与 SHA-256 后，在 `install-state.json` 中记录已验证的 `verified_boot_sha256` 与 `verify-boot:boot_a`。
-  3. 随后执行官方 `resume --erase-android` 完成 `boot_a` 刷写、全量 `sha256sum /dev/disk/by-partlabel/boot_a` 回读校验、双份 GPT 标记与最终重启。
-  > ⚠️ **绝对禁止**在未实际观察到 macOS 正常启动且稳定运行前跳过 `verify-boot` 直接刷写 `boot_a`。
+- **实机现象**：macOS 27.3 已成功从 UFS 启动，`SDAM_B64`（`0x50..0x57`）已被清零为 `AAAAAAAAAAA=`，但 `TRIAL_B64`（原 `0x7d..0x7e`）读取为 `AAA=`。
+- **根因验证**：实机测试确认 **Xiaomi `OS4.0.6.0.XPYCNXM` 固件会在每次热重启时自动将 `SDAM2 0x7d..0x7e` 归零**，而 **`0x45..0x46` 在热重启后可完整保留**。
+- **彻底修复**：在编译前应用 `patches/os4-sdam-trial-offset.patch`（将 `sdam_trial_offset` 从 `0x7d` 迁至 `0x45`），使 `installer.img` 与 `BOOT.BIN` 均使用 `0x45..0x46`，实机已验证 `PianoBootMailbox: trial-ack ok` 与 `clear-attempts ok` 一次通过。
+- **若在未打该补丁的旧构建上遇到该报错**：须先通过 `watch_macos_reset.py --min-uptime 110` 实测确认 macOS 27.3 能正常从硬盘启动并清除 `0x50..0x57`（`SDAM_B64=AAAAAAAAAAA=`），再继续 `boot_a` 刷写与全量 SHA-256 回读校验；**绝对禁止**在未验证 macOS 实际可启动前跳过检查直接刷写 `boot_a`。
