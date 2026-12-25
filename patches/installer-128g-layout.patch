@@ -1,0 +1,15 @@
+diff --git a/tools/installer/layout.py b/tools/installer/layout.py
+index 2ad9d9d9..d406ed5d 100644
+--- a/tools/installer/layout.py
++++ b/tools/installer/layout.py
+@@ -32,8 +32,8 @@ GIB = 1024 ** 3
+ ALIGN = CFG['alignment_bytes'] // SECTOR
+ PROTECTED_COUNT = len(CFG['protected'])
+ USERDATA_NUMBER = PROTECTED_COUNT + 1
+-MIN_DISK_SECTORS = 180 * GIB // SECTOR
+-DISK_PRESETS = {256: 60817408, 512: CFG['disk_sectors']}
++MIN_DISK_SECTORS = 100 * GIB // SECTOR
++DISK_PRESETS = {128: 30830592, 256: 60817408, 512: CFG['disk_sectors']}
+ APFS = '7C3457EF-0000-11AA-AA11-00306543ECAC'
+ EFI = 'C12A7328-F81F-11D2-BA4B-00A0C93EC93B'
+ LINUX = '0FC63DAF-8483-4772-8E79-3D69D8477DE4'

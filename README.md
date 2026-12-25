@@ -1,0 +1,82 @@
+# 小米平板 8 Pro（8+128GB / `piano`）Windows + WSL2 安装 Android + macOS 27.3 双系统完整指南（基于 `v1.3.1`）
+
+本仓库记录并整理了在 **Windows 11 + WSL2（Ubuntu 24.04）** 环境下，基于上游项目 [`counhopig/xiaomipad-8pro-macos-linux`](https://github.com/counhopig/xiaomipad-8pro-macos-linux)（`v1.3.1`，commit `2b9ce740`）以及参考指南 [`JreeyPang/jreey-xiaomipad8pro-macos27-3`](https://github.com/JreeyPang/jreey-xiaomipad8pro-macos27-3)，在 **小米平板 8 Pro 最小配置（8GB RAM + 128GB UFS，`piano` / `25091RP04C`，BOE 屏幕）** 上从零构建并实机验证通过 **Android（20.00 GiB）+ macOS 27.3（`26C62`，Native Metal V2，82.74 GiB）持久化双系统** 的完整流程、实测补丁与排障脚本。
+
+> **致谢与声明**：
+> - 所有底层内核移植、驱动、Metal V2、Stage 0 引导与安装框架均归功于上游仓库 [`counhopig/xiaomipad-8pro-macos-linux`](https://github.com/counhopig/xiaomipad-8pro-macos-linux)。
+> - Windows/WSL2 指南结构与通用救砖/监控脚本参考了 [`JreeyPang/jreey-xiaomipad8pro-macos27-3`](https://github.com/JreeyPang/jreey-xiaomipad8pro-macos27-3)。
+> - 本仓库**不包含**任何 Apple（KDK / SDK / macOS 镜像）、Qualcomm 或小米（ROM / 固件 / 序列号 / 备份镜像）专有或隐私文件。
+
+---
+
+## 实机验证环境与分区方案
+
+| 项目 | 实测参数 |
+| :--- | :--- |
+| 设备型号 | Xiaomi Pad 8 Pro（`piano` / `25091RP04C`，SM8750P，BOE 面板，已解锁 Bootloader） |
+| 内存与闪存 | 8 GB RAM（FDT 实测双段可用窗口 `2–4 GiB` + `34–40 GiB`）+ 128 GB SKhynix UFS（`30,830,592` 个 4 KiB 扇区 = `117.61 GiB`） |
+| 原厂 Android 底包 | `OS4.0.6.0.XPYCNXM`（运行于 Slot A，`current-slot: a`）+ `OS3.0.303.0.WPYCNXM`（提取旧版固件 blob） |
+| 上游构建版本 | `xiaomipad-8pro-macos-linux` `v1.3.1`（`2b9ce740`），macOS 27.3 `26C62` Native Metal V2 |
+| `userdata`（Android） | `20.00 GiB`（`21,474,836,480 B`） |
+| `macos_esp` | `1.00 GiB`（`1,073,741,824 B`，FAT32，含 `BOOT.BIN`、`UniXNU.efi`、`unixnu.toml`、`IDENTITY.BIN`） |
+| `macos_nvram` | `8 MiB`（`8,388,608 B`） |
+| `macos`（APFS） | `82.74 GiB`（`88,843,726,848 B`，由 `disk.sparse` 展开并可装入全部系统/工作环境） |
+
+> 💡 **128GB 空间分配建议**：
+> 128GB 机型总可用空间约 `117.61 GiB`，扣除固件与 `super`（约 `13 GiB`）后，留给 `userdata + macos_esp + macos_nvram + macos` 约 `103.7 GiB`。若需给 Android 更多空间，可在构建时调整 `--android-gib`（例如 `20` ~ `32` GiB，不建议低于 `20 GiB`）。
+
+---
+
+## 相比通用指南的 5 项关键适配与修复（8+128GB & `v1.3.1`）
+
+1. **修复 `v1.3.1` XNU 持久化启动早期 Panic（`patches/v1.3.1-fix-sdam-map-unmappable.patch`）**：
+   - 上游 `v1.3.1`（commit `ae524ea9`）在 `sm8750_sdam_map()` 中使用 `ml_io_map()` 映射了 `KMA_PERMANENT` MMIO 区域，随后又调用 `ml_io_unmap()` 释放，导致在持久化引导（`piano_reset_cause_init`）阶段直接触发 `vm_map_delete(...): Attempting to remove permanent VM map entry @vm_map.c:8985` panic 并秒重启。
+   - 补丁将 `sm8750_sdam_map()` 的 4 处 `ml_io_map(...)` 替换为 `ml_io_map_unmappable(..., VM_WIMG_IO)`，实机验证可直接进入 macOS 桌面。
+2. **解除 128GB 磁盘最小扇区限制（`patches/installer-128g-layout.patch`）**：
+   - 上游 `tools/installer/layout.py` 默认 `MIN_DISK_SECTORS = 180 * GIB // SECTOR`（面向 256/512GB）。补丁将其调整为 `100 * GIB // SECTOR` 并加入 `128: 30830592` 预设。
+3. **适配 `OS4.0.6.0.XPYCNXM` OTA 升级后的 `vm-bootsys` GUID 互换（`patches/board-piano-slot-a-vm-bootsys.patch`）**：
+   - 本地 OTA 升级至 `OS4.0.6.0.XPYCNXM` 并切至 Slot A 后，`vm-bootsys_a` 与 `vm-bootsys_b` 的分区类型 GUID 会互换。新建独立板型配置 `boards/piano-128-a` 即可在保持上游 `boards/piano` 构建不变的前提下通过 `installer` 保护分区校验。
+4. **解决 `OS4.0.6.0.XPYCNXM` 下 PMIC SDAM2 `0x7d..0x7e` 热重启清零问题**：
+   - 实测发现 Xiaomi `OS4.0.6.0` ABL/PMIC 固件会在每次热重启时将 `SDAM2 0x7d..0x7e`（`sdam_trial_offset`）清零，而运行期核心邮箱 `0x50..0x57`（`sdam_offset`）正常保留且会被 macOS `PianoBootMailbox` 清零为 `AAAAAAAAAAA=`。文档详述了如何通过 `watch_macos_reset.py` 实测确认试用健康后再安全完成 `boot_a` 刷写与全量 SHA-256 回读校验。
+5. **Windows + WSL2 管道化 Stdio USB 串口桥（`scripts/win-stdio-com-bridge.py` + `scripts/wsl-install-wrapper.py`）**：
+   - 相比 TCP Socket 转发，直接通过标准输入输出管道桥接 Windows `COM` 口（`1d6b:0104`），配合 256 KiB 分块 `gzip` 传输与 `usbser.sys` 自动重试，在写入/校验 `20.87 GiB` `disk.sparse` 及回读 `boot_a` 时零断连完成。
+
+---
+
+## 目录结构
+
+```text
+.
+├── README.md
+├── LICENSE
+├── .gitignore
+├── docs/
+│   ├── 01-windows-wsl2-setup.md            # Windows 宿主与 WSL2 (Ubuntu 24.04) 环境配置
+│   ├── 02-8g128g-partition-and-build.md    # 输入提取、8GB 内存探测、补丁应用与 128GB 镜像构建
+│   ├── 03-dualboot-install-and-pitfalls.md # Slot A 迁移、双份备份、实机刷写与深度排障
+│   └── 04-post-install-backup-and-cleanup.md # 救砖包打包、实机验收清单与环境清理
+├── patches/
+│   ├── v1.3.1-fix-sdam-map-unmappable.patch    # 修复 v1.3.1 sm8750_sdam_map 永久映射 panic
+│   ├── installer-128g-layout.patch             # 解除 128GB 磁盘最小扇区限制
+│   ├── board-piano-slot-a-vm-bootsys.patch     # OS4.0.6.0 Slot A vm-bootsys GUID 互换适配
+│   ├── wsl2-preflight-seccomp.patch            # (参考) 旧版 WSL2 seccomp 兼容补丁
+│   └── arm64-parse-piano-reset-to-as-string.patch # (参考) 旧版 boot-args 字符串解析补丁
+└── scripts/
+    ├── win-stdio-com-bridge.py             # Windows 侧 USB 串口 (1d6b:0104) stdio 桥接器
+    ├── wsl-install-wrapper.py              # WSL2 侧安装/恢复包装器（含分块下载与重试）
+    ├── watch_macos_reset.py                # 试用期间 macOS USB 串口 (1209:0001) 在线时长监控
+    ├── pack-rescue-backup.py               # SHA-256 校验救砖备份打包脚本
+    ├── win-com-bridge.py                   # (参考) 旧版 TCP COM 桥接器
+    ├── wsl-update-wrapper.py               # (参考) 旧版升级包装器
+    ├── pad8pro-win-setup.ps1               # Windows 侧环境辅助初始化脚本
+    └── pad8pro-ubuntu-setup.sh             # WSL2 侧环境辅助初始化脚本
+```
+
+---
+
+## 阅读顺序
+
+1. [01-windows-wsl2-setup.md](docs/01-windows-wsl2-setup.md) — 准备 Windows + WSL2 + Docker/KVM + `fastboot-win` + 串口桥。
+2. [02-8g128g-partition-and-build.md](docs/02-8g128g-partition-and-build.md) — 准备输入文件、做 8GB 零写入探测、应用补丁并编译 `bundle-android-macos`。
+3. [03-dualboot-install-and-pitfalls.md](docs/03-dualboot-install-and-pitfalls.md) — 迁移 Slot A、双份备份原厂镜像、执行分区刷写、处理 `SDAM2` 问题与刷入 `boot_a`。
+4. [04-post-install-backup-and-cleanup.md](docs/04-post-install-backup-and-cleanup.md) — 打包救砖压缩包与实机双系统验收。

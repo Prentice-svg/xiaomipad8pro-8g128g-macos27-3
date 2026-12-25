@@ -1,0 +1,19 @@
+--- boards/piano/board.toml	2026-12-25 18:54:19.493873548 +0800
++++ boards/piano-128-a/board.toml	2026-12-25 20:55:42.533316227 +0800
+@@ -890,14 +890,14 @@
+ first = 17920
+ last = 23039
+ name = "vm-bootsys_a"
+-type = "77036CD4-03D5-42BB-8ED1-37E5A88BAA34"
++type = "7B034C58-8AFC-4974-9444-B03FBEE85236"
+ 
+ [[installer.protected]]
+ number = 18
+ first = 23040
+ last = 28159
+ name = "vm-bootsys_b"
+-type = "7B034C58-8AFC-4974-9444-B03FBEE85236"
++type = "77036CD4-03D5-42BB-8ED1-37E5A88BAA34"
+ 
+ [[installer.protected]]
+ number = 19
