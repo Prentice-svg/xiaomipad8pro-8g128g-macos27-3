@@ -4,6 +4,7 @@
 
 > **致谢与声明**：
 > - 所有底层内核移植、驱动、Metal V2、Stage 0 引导与安装框架均归功于上游仓库 [`counhopig/xiaomipad-8pro-macos-linux`](https://github.com/counhopig/xiaomipad-8pro-macos-linux)。
+> - 原生触摸屏软键盘、禁止软件更新弹窗及 Type-C DP 外接显示输出栈移植自 [`yzddmr6/onepluspad-2pro-macos`](https://github.com/yzddmr6/onepluspad-2pro-macos)（`v0.16.0`），并针对小米平板 8 Pro（`DIO4485` SBU 多路复用、BOE 面板 2 管道 QSEED 缩放、60 Hz 默认优选与拔插稳定性）进行了适配与修复。
 > - Windows/WSL2 指南结构与通用救砖/监控脚本参考了 [`JreeyPang/jreey-xiaomipad8pro-macos27-3`](https://github.com/JreeyPang/jreey-xiaomipad8pro-macos27-3)。
 > - 本仓库**不包含**任何 Apple（KDK / SDK / macOS 镜像）、Qualcomm 或小米（ROM / 固件 / 序列号 / 备份镜像）专有或隐私文件。
 
@@ -44,6 +45,11 @@
    - 修复 `PianoPower.cpp` 在瞬态 UCSI 命令完成（`notify_pending < 1000ms`）期间向下游 `Sm8750UsbHost` 暴露短暂 `valid=0` 导致的 `fresh 0 <-> fresh 1` 刷屏问题（实机日志从 3,118 条降至 8 条）。
 6. **Windows + WSL2 管道化 Stdio USB 串口桥（`scripts/win-stdio-com-bridge.py` + `scripts/wsl-install-wrapper.py`）**：
    - 相比 TCP Socket 转发，直接通过标准输入输出管道桥接 Windows `COM` 口（`1d6b:0104`），配合 256 KiB 分块 `gzip` 传输与 `usbser.sys` 自动重试，在写入/校验 `20.87 GiB` `disk.sparse` 及回读 `boot_a` 时零断连完成。
+7. **原生触摸屏软键盘与屏蔽更新弹窗（`patches/port-v016-touch-osk-and-no-update-nag.patch`）**：
+   - 移植自 `onepluspad-2pro-macos` `v0.16.0`：`PianoTouchKeyboard.app` / `piano-osk` 监听原生触摸输入并在点击文本框时自动弹出，同时禁用 `com.apple.SoftwareUpdateNotificationManager` 更新弹窗。
+8. **Type-C DisplayPort 外接显示器完整支持与流畅度优化（`patches/port-v016-usbc-dp-external-display.patch`）**：
+   - 适配小米平板 8 Pro 的 **`DIO4485`** SBU 多路复用器（`i2c3` GPIO 44/45，地址 `0x42`）、`ComboPhy`（`ldog3` 1200 mV / `ldod2` 880 mV）、`Sm8750Dp`、`Sm8750Dpu` 双输出与共享 SPI 83 VSync、`NativeGopDisplayExternal`。
+   - 实机修复外接输出尺寸校验/关中断 `IOLog` 恐慌及 Type-C 拔线回退 `UTMI-as-PIPE` 时钟问题；并开启小米 8 Pro 内屏 **2 管道 QSEED 硬件缩放**（镜像/缩放不再退回 CPU 软拷贝）与外接显示器 **≥ 60 Hz 默认模式优选**。
 
 ---
 
@@ -66,6 +72,8 @@
 │   ├── gpu-8gb-memory-tuning.patch                # 8GB 机型 GPU 上限/预留优化 (4096 / 768 MiB)
 │   ├── fix-ucsi-transient-notify-flap.patch       # 抑制 PianoPower 瞬态 UCSI fresh 0<->1 抖动
 │   ├── board-piano-slot-a-vm-bootsys.patch        # OS4.0.6.0 Slot A vm-bootsys GUID 互换适配
+│   ├── port-v016-touch-osk-and-no-update-nag.patch # 移植 v0.16.0 原生触摸软键盘与屏蔽更新弹窗
+│   ├── port-v016-usbc-dp-external-display.patch   # 移植 v0.16.0 Type-C DP 外接显示、2 管道 QSEED 与 60Hz 优选
 │   ├── wsl2-preflight-seccomp.patch               # (参考) 旧版 WSL2 seccomp 兼容补丁
 │   └── arm64-parse-piano-reset-to-as-string.patch # (参考) 旧版 boot-args 字符串解析补丁
 └── scripts/
