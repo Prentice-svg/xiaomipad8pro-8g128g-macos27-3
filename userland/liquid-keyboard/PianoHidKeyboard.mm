@@ -145,6 +145,26 @@ void PianoHidInit(void) {
     }
 }
 
+
+BOOL PianoHidIsVirtualDeviceReady(void) {
+    PianoHidInit();
+    return gHidDevice != NULL;
+}
+
+BOOL PianoHidSendKeyTap(uint8_t modifiers, uint8_t usage) {
+    PianoHidInit();
+    if (!gHidDevice) return NO;
+    PianoKbdReport down = {1, modifiers, 0, {usage, 0, 0, 0, 0, 0}};
+    PianoKbdReport up   = {1, 0, 0, {0, 0, 0, 0, 0, 0}};
+    IOReturn rc = IOHIDUserDeviceHandleReportWithTimeStamp(gHidDevice, mach_absolute_time(),
+                                                           (const uint8_t *)&down, sizeof(down));
+    if (rc != kIOReturnSuccess) return NO;
+    usleep(10000);
+    IOHIDUserDeviceHandleReportWithTimeStamp(gHidDevice, mach_absolute_time(),
+                                             (const uint8_t *)&up, sizeof(up));
+    return YES;
+}
+
 BOOL PianoHidSendKeyState(uint8_t modifiers, const uint8_t * _Nullable keys, uint32_t count) {
     PianoHidInit();
     uint8_t clamped[6] = {0};

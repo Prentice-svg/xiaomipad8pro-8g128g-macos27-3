@@ -11,7 +11,11 @@
 - [x] **Type-C DP 外接显示核心修复**：`DIO4485` SBU 多路复用、热拔插/关中断 `IOLog` Panic 修复、2 管道 QSEED 硬件缩放、≥ 60 Hz 默认优选
 - [x] **DP 高刷 EDID 扩展与链路诊断**：新增 `1080p@120/100Hz`、`4K@50Hz`、`4096×2160@60Hz`、`720p@60/120Hz`、Standard Timings、`kMaxModes=64` 防溢出，以及 `Sm8750Dp` / `Sm8750UsbHost` 的 DPCD/HBR3/Pin-Assignment 诊断日志
 - [x] **OPPO Pad Mini 液态玻璃虚拟键盘移植**：`userland/liquid-keyboard/`（对接 `IOHIDUserDevice` 免弹窗通道，随镜像打入）
-- [x] **内置 `PianoTouchKeyboard` 升级**：`NSVisualEffectView` 毛玻璃 UI、Backspace/Return 45 ms 防抖、与 `PianoLiquidKeyboard` 自动退避共存
+- [x] **联想 Y700 四代套件移植（`EldenKeyboard v3.4` + `PianoUnlock` + `piano-powerkey-sleep`）**：
+  - `userland/elden-keyboard/`：完整 6 行 Mac 液态玻璃浮动键盘（已对接 `IOHIDUserDevice` 免弹窗通道与 `CGEvent` 兜底，随镜像打入）
+  - `userland/piano-unlock/`：触控 PIN / 九宫格手势锁屏 + `EldenAudioSpinGuard`（已适配 `2136×3200` 并通过 ASan+UBSan 单测）
+  - `userland/piano-powerkey-sleep/`：电源键一键锁屏/息屏工具（已直接编译进镜像 `/usr/local/bin/piano-powerkey-sleep`）
+- [x] **内置 `PianoTouchKeyboard` 升级**：`NSVisualEffectView` 毛玻璃 UI、Backspace/Return 45 ms 防抖、与 `PianoLiquidKeyboard` / `PianoEldenKeyboard` 自动退避共存
 - [x] **日用功耗优化（移植自一加 `v0.16.0`/`v0.17.0` & OPPO `#130`）**：
   - `Sm8750Dpu` 静态画面硬件 AVR 自动降刷（`120 Hz -> 60 Hz`，`sm8750-dpu-still-hz=0` 可回退）
   - `Sm8750Gpu` 关闭非输入光标 `wakeBoost`、`sm8750-gpu-idle-ms=1000`、宿主 `MX/CX` 压低至 `0x40/0x140` 且 GMU 唤醒不顶回 `TURBO_L3`
@@ -27,9 +31,14 @@
   - 分别测试扩展坞与直连 C-to-DP / C-to-HDMI 线，读取 `Sm8750Dp: diag:` 与 `port: notification: pin X(...)`，确认受限于 Pin Assignment `D`（2-lane）还是 DPCD/线材速率，验证 `1080p@120Hz` 是否已可用
 - [ ] **休眠与日用功耗实测**：
   - 运行 `tools/read-sleep-forensics.py` 读取真实休眠驻留、唤醒源及亮屏/息屏功耗，对比静态 `60 Hz` AVR 与 GPU 降压后的实机电流改善
-- [ ] **启用液态玻璃虚拟键盘**：在平板 macOS 终端运行一键安装脚本测试手感与三形态切换：
+- [ ] **启用液态玻璃虚拟键盘 & 触控锁屏**：在平板 macOS 终端按需运行一键安装脚本测试手感：
   ```bash
+  # 首选：联想 Y700 6 行完整 Mac 液态玻璃键盘 v3.4
+  "/Library/Input Methods/PianoTouchKeyboard.app/Contents/Resources/piano-elden-keyboard/build-and-install.sh"
+  # 备选：OPPO 风格停靠/悬浮/竖屏全宽液态玻璃键盘
   "/Library/Input Methods/PianoTouchKeyboard.app/Contents/Resources/piano-liquid-keyboard/build-and-install.sh"
+  # 可选：触控 PIN / 九宫格手势锁屏
+  bash "/Library/Input Methods/PianoTouchKeyboard.app/Contents/Resources/piano-unlock/build_elden_unlock.sh"
   ```
 - [ ] **亮度滑块最低档与日常触控验收**：确认亮度拖到最左不黑屏、内置毛玻璃键盘防抖有效
 

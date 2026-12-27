@@ -56,9 +56,9 @@
    - 借鉴一加平板 2 Pro `v0.16.0` / `v0.17.0`：在 `Sm8750Gpu` 中关闭非输入类光标/后台 `wakeBoost`、将 `sm8750-gpu-idle-ms` 缩短为 `1000 ms`、S10 与空闲期将宿主机 `MX`/`CX` 电源轨压低至 `0x40`/`0x140` 并避免 GMU 唤醒顶回 `TURBO_L3`。
    - 借鉴 OPPO Pad Mini `#130`：未插电且空闲时将 `PianoPower` 主循环等待放宽至 `5000 ms` 减少唤醒。
    - 借鉴一加 `v0.17.0`：修复 `PianoBacklight` 亮度滑块拖到 0 时屏幕全黑的问题，改为保留最低可见档位。
-10. **OPPO Pad Mini 液态玻璃虚拟键盘移植与内置键盘升级（`userland/liquid-keyboard/`、`patches/port-v016-touch-osk-and-no-update-nag.patch`）**：
-    - 移植 `GuangYiDing/OPPO-Pad-Mini-macOS-Release`（`BSD-2-Clause-Patent`）的 Liquid Glass 液态玻璃多点触控虚拟键盘至 `userland/liquid-keyboard/`，对接小米平板 8 Pro 原生 `IOHIDUserDevice` 免弹窗通道，随 `BOOT.BIN` 打包并在平板 macOS 上执行 `build-and-install.sh` 即可本机编译安装。
-    - 同时将内置 `PianoTouchKeyboard.app` 升级为 `NSVisualEffectView` 毛玻璃 UI，加入 Backspace/Return 45 ms 防抖，并在检测到 `PianoLiquidKeyboard.app` 运行时自动退避。
+10. **双方案液态玻璃虚拟键盘与触控锁屏/电源键息屏套件移植（`userland/`、`patches/port-v016-touch-osk-and-no-update-nag.patch`）**：
+    - 移植 `chenyuhao0628/legion-y700-gen4-macos`（`BSD-2-Clause-Patent`）的 **`EldenKeyboard v3.4`**（`userland/elden-keyboard/`，完整 6 行 Mac 液态玻璃浮动键盘，已对接小米原生 `IOHIDUserDevice` 免弹窗通道）、**`PianoUnlock`**（`userland/piano-unlock/`，触控 PIN/九宫格锁屏 + `audiomxd` 空转抑制，已适配 `2136×3200`）与 **`piano-powerkey-sleep`**（`userland/piano-powerkey-sleep/`，已编入 `/usr/local/bin/piano-powerkey-sleep`）。
+    - 保留移植自 `GuangYiDing/OPPO-Pad-Mini-macOS-Release` 的 Liquid Glass 虚拟键盘（`userland/liquid-keyboard/`），并将内置 `PianoTouchKeyboard.app` 升级为 `NSVisualEffectView` 毛玻璃 UI + 45 ms 防抖 + 与两款液态玻璃键盘自动退避共存。
 
 ---
 
@@ -88,7 +88,10 @@
 │   ├── wsl2-preflight-seccomp.patch               # (参考) 旧版 WSL2 seccomp 兼容补丁
 │   └── arm64-parse-piano-reset-to-as-string.patch # (参考) 旧版 boot-args 字符串解析补丁
 ├── userland/
-│   └── liquid-keyboard/                    # 移植自 OPPO Pad Mini 的 Liquid Glass 虚拟键盘源码与安装脚本
+│   ├── elden-keyboard/                     # 移植自 Y700 四代的 6 行 Mac 液态玻璃键盘 v3.4
+│   ├── liquid-keyboard/                    # 移植自 OPPO Pad Mini 的 Liquid Glass 虚拟键盘源码与安装脚本
+│   ├── piano-powerkey-sleep/               # 电源键一键锁屏/息屏工具源码与 LaunchAgent
+│   └── piano-unlock/                       # 移植自 Y700 四代的触控 PIN/手势锁屏与 audiomxd 防空转
 └── scripts/
     ├── win-stdio-com-bridge.py             # Windows 侧 USB 串口 (1d6b:0104) stdio 桥接器
     ├── wsl-install-wrapper.py              # WSL2 侧安装/恢复包装器（含分块下载与重试）

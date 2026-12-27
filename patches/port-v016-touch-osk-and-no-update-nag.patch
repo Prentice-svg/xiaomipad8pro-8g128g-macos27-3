@@ -216,7 +216,7 @@ index 5220626c..3306c01c 100644
  
  #ifdef __cplusplus
 diff --git a/userland/osk/build.py b/userland/osk/build.py
-index f9e95fe6..65cdf08b 100644
+index f9e95fe6..e1c0f51e 100644
 --- a/userland/osk/build.py
 +++ b/userland/osk/build.py
 @@ -1,6 +1,6 @@
@@ -227,7 +227,7 @@ index f9e95fe6..65cdf08b 100644
  import os
  from pathlib import Path
  import plistlib
-@@ -8,33 +8,70 @@ import shutil
+@@ -8,33 +8,90 @@ import shutil
  import subprocess
  import sys
  
@@ -303,14 +303,34 @@ index f9e95fe6..65cdf08b 100644
 +        strings.write_bytes(plistlib.dumps({'CFBundleDisplayName': title, 'CFBundleName': title}))
 +    sign(app, 'com.apple.developer.hid.virtual.device')
 +
-+    liquid_src = source.parent / 'liquid-keyboard'
-+    if liquid_src.is_dir():
-+        liquid_dst = app / 'Contents/Resources/piano-liquid-keyboard'
-+        shutil.rmtree(liquid_dst, ignore_errors=True)
-+        shutil.copytree(liquid_src, liquid_dst)
-+        installer = liquid_dst / 'build-and-install.sh'
-+        if installer.exists():
-+            installer.chmod(0o755)
++    for folder_name, dest_name, scripts in (
++        ('liquid-keyboard', 'piano-liquid-keyboard', ('build-and-install.sh',)),
++        ('elden-keyboard', 'piano-elden-keyboard', ('build-and-install.sh',)),
++        ('piano-unlock', 'piano-unlock', ('build_elden_unlock.sh', 'restore_authdb.sh')),
++        ('piano-powerkey-sleep', 'piano-powerkey-sleep', ()),
++    ):
++        src_dir = source.parent / folder_name
++        if src_dir.is_dir():
++            dst_dir = app / 'Contents/Resources' / dest_name
++            shutil.rmtree(dst_dir, ignore_errors=True)
++            shutil.copytree(src_dir, dst_dir)
++            for sc in scripts:
++                p_sc = dst_dir / sc
++                if p_sc.exists():
++                    p_sc.chmod(0o755)
++
++    pks_src = source.parent / 'piano-powerkey-sleep/piano-powerkey-sleep.c'
++    if pks_src.exists():
++        pks_obj = work / 'piano-powerkey-sleep.o'
++        pks_bin = root / 'usr/local/bin/piano-powerkey-sleep'
++        pks_bin.parent.mkdir(parents=True, exist_ok=True)
++        subprocess.run([cc, '-target', 'arm64e-apple-macos14.0', '-isysroot', sdk, '-Wall', '-Wextra', '-Werror', '-O2',
++                        '-c', pks_src, '-o', pks_obj], check=True)
++        subprocess.run([ld, '-arch', 'arm64e', '-platform_version', 'macos', '14.0', '26.1', '-syslibroot', sdk, '-o', pks_bin, pks_obj,
++                        '-framework', 'CoreFoundation', '-framework', 'IOKit', '-lSystem'], check=True)
++        pks_bin.chmod(0o755)
++        subprocess.run([signer, 'sign', '--config-file', '/dev/null', '--binary-identifier',
++                        'org.piano.powerkey-sleep', pks_bin], check=True)
 +
  
  if __name__ == '__main__':
@@ -1102,10 +1122,10 @@ index 00000000..1b72aa51
 +#endif
 diff --git a/userland/osk/TouchKeyboard.m b/userland/osk/TouchKeyboard.m
 new file mode 100644
-index 00000000..bec8d4ca
+index 00000000..2c590a73
 --- /dev/null
 +++ b/userland/osk/TouchKeyboard.m
-@@ -0,0 +1,516 @@
+@@ -0,0 +1,517 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +// The desktop's on-screen keyboard. The system runs it as an input method of the palette kind, which works beside the user's own
 +// input method and hears whenever the focus enters or leaves a client: it rises where text can go, and types as a HID keyboard.
@@ -1543,7 +1563,8 @@ index 00000000..bec8d4ca
 +    NSScreen *screen = nil;
 +    for (NSScreen *s in NSScreen.screens)
 +        if (CGDisplayIsBuiltin([s.deviceDescription[@"NSScreenNumber"] unsignedIntValue])) screen = s;
-+    const BOOL liquidActive = [NSRunningApplication runningApplicationsWithBundleIdentifier:@"org.piano.liquidkeyboard"].count > 0;
++    const BOOL liquidActive = [NSRunningApplication runningApplicationsWithBundleIdentifier:@"org.piano.liquidkeyboard"].count > 0 ||
++                              [NSRunningApplication runningApplicationsWithBundleIdentifier:@"org.piano.eldenkeyboard"].count > 0;
 +    const BOOL raise = !liquidActive && screen && !locked && (choice == kNoChoice ? takesText : choice == kRaise);
 +    if (raise) {
 +        NSRect place = screen.frame;
