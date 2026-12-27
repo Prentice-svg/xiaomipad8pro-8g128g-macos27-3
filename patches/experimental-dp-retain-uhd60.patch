@@ -1,0 +1,27 @@
+diff --git a/drivers/soc/dp/DpExternalModes.h b/drivers/soc/dp/DpExternalModes.h
+--- a/drivers/soc/dp/DpExternalModes.h
++++ b/drivers/soc/dp/DpExternalModes.h
+@@ -48,4 +48,6 @@
+       edid.modeCount > EdidInfo::kMaxModes || edid.tile.multiTile()) return table;
+ 
++  // A long DTD list can fill the 16 public slots before CTA VIC 97 is visited.
++  bool haveUhd60 = false;
+   for (unsigned source = 0; source < 2; ++source) {
+     for (size_t i = 0; i < edid.modeCount; ++i) {
+@@ -69,8 +71,13 @@
+       while (index < table.count && table.modes[index] != timing) ++index;
+       if (index != table.count) continue;
+-      table.modes[table.count++] = timing;
+-      if (table.count == DpExternalModes::kMaxModes) break;
++      const bool uhd60 = t.hActive == 3840 && t.vActive == 2160 && ((refresh + 0x8000) >> 16) == 60;
++      if (table.count < DpExternalModes::kMaxModes) {
++        table.modes[table.count++] = timing;
++      } else if (uhd60 && !haveUhd60) {
++        // Only replace the last slot, only after all RGB, link, clock and mixer checks above.
++        table.modes[table.count - 1] = timing;
++      }
++      haveUhd60 |= uhd60;
+     }
+-    if (table.count == DpExternalModes::kMaxModes) break;
+   }
+   if (table.count > 1 && table.modes[0].refresh16_16 < (59u << 16)) {

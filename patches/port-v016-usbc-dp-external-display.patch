@@ -1168,7 +1168,7 @@ index bc39dcfb..e8627ba1 100644
    }
  }
 diff --git a/drivers/soc/display/Sm8750Dpu/DpuFlip.cpp b/drivers/soc/display/Sm8750Dpu/DpuFlip.cpp
-index f2860d99..6d6e0e03 100644
+index f2860d99..60802c87 100644
 --- a/drivers/soc/display/Sm8750Dpu/DpuFlip.cpp
 +++ b/drivers/soc/display/Sm8750Dpu/DpuFlip.cpp
 @@ -31,6 +31,9 @@
@@ -1379,8 +1379,7 @@ index f2860d99..6d6e0e03 100644
 +    gExternalHw.waiter.kick();
 +    bits &= ~extMask;
 +    if (!bits) return;
-   }
--  if (h->line.stray()) h->waiter.kick();   // a storm: the line is off at the GIC now, the waits poll
++  }
 +#endif
 +  __atomic_fetch_or(&h->sticky, bits, __ATOMIC_RELEASE);
 +  bool fireVsync = false;
@@ -1392,13 +1391,14 @@ index f2860d99..6d6e0e03 100644
 +    gVsyncTimeAbs = irqTs;
 +    __atomic_store_n(&gHw.vsync.seq, seq, __ATOMIC_RELEASE);
 +    __atomic_store_n(&gHw.vsync.timeAbs, irqTs, __ATOMIC_RELEASE);
-+    if (gFlipper.vblank.onVsyncIrq()) storeVsync<flip::PanelOutput>(gFlipper, false);
++    if (gFlipper.frameStarted()) storeVsync<flip::PanelOutput>(gFlipper, false);
 +    Sm8750DpuVsyncCallback cb = gVsyncCallback;
 +    void *ctx = gVsyncContext;
 +    if (cb) cb(ctx, irqTs, seq);
 +    if (lock) IOSimpleLockUnlock(lock);
 +    fireVsync = true;
-+  }
+   }
+-  if (h->line.stray()) h->waiter.kick();   // a storm: the line is off at the GIC now, the waits poll
 +  h->waiter.kick();
 +  if (fireVsync) pagani_display_vsync(irqTs, 0);
  }
@@ -1469,7 +1469,53 @@ index f2860d99..6d6e0e03 100644
  // The flip and slice workers share CTL_FLUSH. Hold this lock from staging through the latch.
  IOLock *flipTransactionLock()
  {
-@@ -639,11 +711,8 @@ void flipPanelBegin()
+@@ -633,17 +705,56 @@ uint32_t flipPendingUnderruns(bool clear)
+   return bits & flip::kUnderrunBits;
+ }
+ 
++static uint32_t gStillHz = 60;
++
++static void prepareStill(uint32_t stillHz)
++{
++  const uint32_t bootHz = kModes[kBootModeIndex].hz;
++  if (!stillHz || stillHz >= bootHz || !gHw.mdss || gFlipper.state != flip::State::ready || !gHw.irqLive())
++    return;
++  if (stillHz < 30) stillHz = 30;
++  const uint32_t vsyncPeriod = gHw.rd(kMdp + kIntfBase + kIntfStride + kIntfVsyncPeriod);
++  if (!vsyncPeriod) return;
++  const uint32_t avrVtotal = uint32_t((uint64_t(vsyncPeriod) * bootHz) / stillHz);
++  bool dsiOk = true;
++  for (unsigned l = 0; l < 2; ++l) {
++    IOMemoryMap *m = mapIo(kDsi[l], kDsiBytes);
++    if (!m) { dsiOk = false; break; }
++    volatile auto *regs = reinterpret_cast<volatile uint32_t *>(m->getVirtualAddress());
++    regs[kDsiVidCfg0 / 4] |= kDsiVidAvr;
++    OSSafeReleaseNULL(m);
++  }
++  if (!dsiOk) return;
++  for (unsigned i = 1; i <= 2; ++i) {
++    gHw.wr(kMdp + kIntfBase + kIntfStride * i + kIntfAvrMode, 0u);
++    gHw.wr(kMdp + kIntfBase + kIntfStride * i + kIntfAvrVtotal, avrVtotal);
++  }
++  const uint32_t ctl = gFlipper.path.ctl;
++  gHw.wr(kMdp + kCtlBase + kCtlStride * ctl + kCtlIntfFlush, (1u << 1) | (1u << 2));
++  gHw.wr(kMdp + kCtlBase + kCtlStride * ctl + kCtlFlush, 1u << 31);
++  bool flushed = false;
++  for (unsigned ms = 0; ms < 84; ++ms) {
++    if ((gHw.rd(kMdp + kCtlBase + kCtlStride * ctl + kCtlFlush) & (1u << 31)) == 0) {
++      flushed = true;
++      break;
++    }
++    IOSleep(1);
++  }
++  gHw.withIntrLock([&] { gFlipper.stretches = flushed; });
++  note("panel: static screen AVR %s (%u Hz -> %u Hz, vtotal %u -> %u)",
++       flushed ? "enabled" : "timeout", bootHz, stillHz, vsyncPeriod, avrVtotal);
++}
++
+ void flipPanelBegin()
+ {
+   if (IOLock *lock = __atomic_load_n(&gLock, __ATOMIC_ACQUIRE)) {
      IOLockLock(lock);
      __atomic_store_n(&gPanelPaused, true, __ATOMIC_RELEASE);   // drain the current flip, then reject new ones while the panel worker runs
      gHw.withIntrLock([] {
@@ -1478,12 +1524,19 @@ index f2860d99..6d6e0e03 100644
 -        wr32(gHw.mdss + uintptr_t(kMdp + kTopIntrEn - kMdss), gFlipper.intrEn);
 -        dsb();
 -      }
++      gFlipper.stretch(false);
++      gFlipper.stretches = false;
 +      if (gFlipper.vblank.disable() && gHw.mdss && gFlipper.state == flip::State::ready)
 +        storeVsync<flip::PanelOutput>(gFlipper, false);
      });
      IOLockUnlock(lock);
    }
-@@ -660,6 +729,103 @@ void flipPanelEnd(bool paused)
+@@ -656,10 +767,108 @@ void flipPanelEnd(bool paused)
+     __atomic_store_n(&gPanelPaused, paused, __ATOMIC_RELEASE);
+     if (!paused) gFlipper.invalidateCleanEpochs();
+     IOLockUnlock(lock);
++    if (!paused) prepareStill(gStillHz);
+     gWatch.kick();
    }
  }
  
@@ -1587,7 +1640,7 @@ index f2860d99..6d6e0e03 100644
  bool flipFunction(const OSSymbol *name, void *request, void *handoff, IOReturn *result)
  {
    const OSSymbol *ours = __atomic_load_n(&gSymbol, __ATOMIC_ACQUIRE);
-@@ -671,6 +837,16 @@ bool flipFunction(const OSSymbol *name, void *request, void *handoff, IOReturn *
+@@ -671,6 +880,16 @@ bool flipFunction(const OSSymbol *name, void *request, void *handoff, IOReturn *
      *result = kIOReturnBadArgument;
      return true;
    }
@@ -1604,7 +1657,7 @@ index f2860d99..6d6e0e03 100644
    if (!__atomic_load_n(&gServing, __ATOMIC_ACQUIRE)) {   // not serving: nothing on the panel but the boot framebuffer
      r->result = (r->surface || r->keepBase) ? kSm8750DpuFlipOff : kSm8750DpuFlipShown;
      r->latchUs = r->workUs = 0;
-@@ -698,6 +874,46 @@ bool flipFunction(const OSSymbol *name, void *request, void *handoff, IOReturn *
+@@ -698,6 +917,46 @@ bool flipFunction(const OSSymbol *name, void *request, void *handoff, IOReturn *
    return true;
  }
  
@@ -1651,7 +1704,7 @@ index f2860d99..6d6e0e03 100644
  bool vsyncFunction(const OSSymbol *name, void *request, IOReturn *result)
  {
    if (!name) return false;
-@@ -712,11 +928,22 @@ bool vsyncFunction(const OSSymbol *name, void *request, IOReturn *result)
+@@ -712,11 +971,22 @@ bool vsyncFunction(const OSSymbol *name, void *request, IOReturn *result)
      *result = kIOReturnNoMemory;
      return true;
    }
@@ -1675,7 +1728,7 @@ index f2860d99..6d6e0e03 100644
      switch (r->op) {
        case kSm8750DpuVsyncRegister:
          gVsyncCallback = r->callback;
-@@ -726,21 +953,14 @@ bool vsyncFunction(const OSSymbol *name, void *request, IOReturn *result)
+@@ -726,21 +996,16 @@ bool vsyncFunction(const OSSymbol *name, void *request, IOReturn *result)
            gFlipper.vblank.idleLeft = 0;
            if (!gFlipper.vblank.flipBusy && gFlipper.vblank.enabled && gHw.mdss && gFlipper.state == flip::State::ready) {
              gFlipper.vblank.enabled = false;
@@ -1683,6 +1736,7 @@ index f2860d99..6d6e0e03 100644
 -            wr32(gHw.mdss + uintptr_t(kMdp + kTopIntrEn - kMdss), gFlipper.intrEn);
 -            dsb();
 +            storeVsync<flip::PanelOutput>(gFlipper, false);
++            gFlipper.still(true);
            }
          }
          break;
@@ -1696,10 +1750,11 @@ index f2860d99..6d6e0e03 100644
 -          dsb();
 -        }
 +        if (live && gFlipper.vblank.activity(frames)) storeVsync<flip::PanelOutput>(gFlipper, true);
++        if (live) gFlipper.still(false);
          break;
        }
        case kSm8750DpuVsyncDisable:
-@@ -748,9 +968,7 @@ bool vsyncFunction(const OSSymbol *name, void *request, IOReturn *result)
+@@ -748,9 +1013,8 @@ bool vsyncFunction(const OSSymbol *name, void *request, IOReturn *result)
          gFlipper.vblank.idleLeft = 0;
          if (!gFlipper.vblank.flipBusy && gFlipper.vblank.enabled && gHw.mdss && gFlipper.state == flip::State::ready) {
            gFlipper.vblank.enabled = false;
@@ -1707,10 +1762,11 @@ index f2860d99..6d6e0e03 100644
 -          wr32(gHw.mdss + uintptr_t(kMdp + kTopIntrEn - kMdss), gFlipper.intrEn);
 -          dsb();
 +          storeVsync<flip::PanelOutput>(gFlipper, false);
++          gFlipper.still(true);
          }
          break;
        case kSm8750DpuVsyncQuery:
-@@ -788,6 +1006,30 @@ int cleanSkipSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
+@@ -788,6 +1052,30 @@ int cleanSkipSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
    return 0;
  }
  
@@ -1741,7 +1797,7 @@ index f2860d99..6d6e0e03 100644
  void publishWatchProperties(uint64_t timeouts, uint64_t late, uint64_t underruns, uint64_t smmuFaults,
                              uint64_t refusedStores, bool curReady, uint64_t curFlips, uint64_t curOnly, uint64_t curMaps)
  {
-@@ -943,7 +1185,7 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
+@@ -943,7 +1231,7 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
    __atomic_store_n(&gSymbol, symbol, __ATOMIC_RELEASE);
    __atomic_store_n(&gVsyncSymbol, vsyncSym, __ATOMIC_RELEASE);
    if (cfg.level == 4) registerCleanSkipSysctl();   // machdep.sm8750_dpu_clean_skip=0: every flip cleans whole
@@ -1750,7 +1806,7 @@ index f2860d99..6d6e0e03 100644
    stage(7, cfg.level == 1 ? "B1b step 1: the boot framebuffer's addresses flushed again"
             : cfg.level == 2 ? "B1b step 2: the boot framebuffer shifted by 64 rows and back"
             : cfg.level == 3 ? "B1b step 3: the DPU's SMMU bank in place and a test pattern"
-@@ -964,7 +1206,20 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
+@@ -964,7 +1252,24 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
    }
    stage(8, ready ? "B1b: serving" : "B1b: done");
    if (!ready) return;
@@ -1764,6 +1820,10 @@ index f2860d99..6d6e0e03 100644
 +      note("external output: no memory for its tables (%u pages, physically contiguous)", smmu::kExternalTablePages);
 +  }
 +#endif
++  uint32_t stillHz = 60;
++  PE_parse_boot_argn("sm8750-dpu-still-hz", &stillHz, sizeof(stillHz));
++  gStillHz = stillHz;
++  prepareStill(gStillHz);
    __atomic_store_n(&gServing, true, __ATOMIC_RELEASE);
 +#if SM8750_DPU_EXTERNAL
 +  gPathReady.kick();
@@ -1771,7 +1831,7 @@ index f2860d99..6d6e0e03 100644
    // The watch: every sm8750-dpu-watch s while a surface is on the panel, else asleep until one is (an idle desktop on the boot
    // framebuffer wakes nothing here).
    for (;;) {
-@@ -982,7 +1237,12 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
+@@ -982,7 +1287,12 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
      IOLockUnlock(lock);
      reportDisplayEvents(ev);
      publishWatchProperties(timeouts, late, underruns, smmuFaults, refusedStores, curReady, curFlips, curOnly, curMaps);
@@ -1785,7 +1845,7 @@ index f2860d99..6d6e0e03 100644
  }
  
 diff --git a/drivers/soc/display/Sm8750Dpu/DpuFlip.h b/drivers/soc/display/Sm8750Dpu/DpuFlip.h
-index aaf5230a..5e4cc80a 100644
+index aaf5230a..9e042cd7 100644
 --- a/drivers/soc/display/Sm8750Dpu/DpuFlip.h
 +++ b/drivers/soc/display/Sm8750Dpu/DpuFlip.h
 @@ -43,6 +43,7 @@
@@ -1894,7 +1954,17 @@ index aaf5230a..5e4cc80a 100644
    Target current;             // what the pipes fetch (latched)
    Target programmed;          // shadow register state, including a flush that has not latched
    bool programmedValid = false;
-@@ -402,18 +425,20 @@ class Flipper {
+@@ -376,6 +399,9 @@ class Flipper {
+   uint32_t baseEn = 0;        // bits enabled whenever we run (the underruns, when their status does not latch by itself)
+   VblankGate vblank;
+   uint32_t vblankKeepFrames = 0;
++  bool stretches = false;
++  bool stretched = false;
++  bool leaving = false;
+   bool rawLatch = true;       // TOP INTR_STATUS latches the vsync with its enable off
+   uint32_t foundIntrEn = 0;
+   uint32_t mdssBefore = 0;    // MDSS HW_INTR_STATUS after the DPU's enables went off: another block holds the line when not 0
+@@ -402,18 +428,47 @@ class Flipper {
    {
      hw.withIntrLock([&] {
        intrEn = v;
@@ -1904,11 +1974,38 @@ index aaf5230a..5e4cc80a 100644
        hw.barrier();
      });
    }
++  void stretch(bool on)
++  {
++    if constexpr (Out::kPanel) {
++      for (unsigned i = 1; i <= 2; ++i)
++        hw.wr(kMdp + kIntfBase + kIntfStride * i + kIntfAvrControl, on ? 1u : 0u);
++      hw.barrier();
++      leaving = false;
++      __atomic_store_n(&stretched, on, __ATOMIC_RELEASE);
++    }
++  }
++  void still(bool on)
++  {
++    if constexpr (Out::kPanel) {
++      if (on && stretches) stretch(true);
++      else leaving = stretched;
++    }
++  }
++  bool frameStarted()
++  {
++    if constexpr (Out::kPanel) {
++      if (leaving) stretch(false);
++    }
++    if (!vblank.onVsyncIrq()) return false;
++    still(true);
++    return true;
++  }
    void vsyncOn()
    {
 -    hw.vsyncArm();   // first: an interrupt right after the enable already counts
 +    hw.vsyncArm();
      hw.withIntrLock([&] {
++      still(false);
        if (vblank.beginFlip(vblankKeepFrames)) {
 -        hw.wr(kMdp + kTopIntrClear, kVsyncIntf1);
 -        intrEn |= kVsyncIntf1;
@@ -1920,7 +2017,7 @@ index aaf5230a..5e4cc80a 100644
          hw.barrier();
        }
      });
-@@ -422,9 +447,10 @@ class Flipper {
+@@ -422,25 +477,27 @@ class Flipper {
    {
      hw.withIntrLock([&] {
        if (vblank.endFlip()) {
@@ -1932,9 +2029,10 @@ index aaf5230a..5e4cc80a 100644
 +        hw.wr(kMdp + kTopIntrEn, shared.enabled[0] | shared.enabled[1]);
 +        hw.wr(kMdp + kTopIntrClear, Out::kVsync);
          hw.barrier();
++        still(true);
        }
      });
-@@ -432,15 +458,15 @@ class Flipper {
+   }
    // Underrun bits since the last call (the raw status, and what the handler cleared), cleared.
    uint32_t underruns()
    {
@@ -1953,7 +2051,7 @@ index aaf5230a..5e4cc80a 100644
  
    // ------------------------------------------------------------------------------------------------- program and latch
    // Vertical downscaling raises the per-pipe clock floor by src_h / dst_h (Linux dpu_plane.c _dpu_plane_calc_clk and
-@@ -469,9 +495,10 @@ class Flipper {
+@@ -469,9 +526,10 @@ class Flipper {
        hw.wr(b + kSrc0Addr, rectAddress(ps.offset[0], t));
        if (ps.multirect) hw.wr(b + kSrc1Addr, rectAddress(ps.offset[1], t));
        hw.wr(b + kYStride0, ps.multirect ? t.stride << 16 | t.stride : (ps.ystride0 & 0xffff0000u) | t.stride);
@@ -1967,7 +2065,7 @@ index aaf5230a..5e4cc80a 100644
      }
      // Follow staged values, not current: rollback must restore a failed flush too.
      programmed = t;
-@@ -511,7 +538,7 @@ class Flipper {
+@@ -511,7 +569,7 @@ class Flipper {
        if (woke) {
          ++l.irqs;
          hw.irqDelivered();
@@ -1976,7 +2074,7 @@ index aaf5230a..5e4cc80a 100644
          hw.irqMiss();   // the vsync is pending with its enable on and the handler never cleared it: the interrupt was lost
        }
      }
-@@ -519,7 +546,7 @@ class Flipper {
+@@ -519,7 +577,7 @@ class Flipper {
    Latch flushCombined(const Target *baseNext, const cursor::Target *curNext, int nextBaseSlot = -1, int nextCurSlot = -1)
    {
      const uint32_t baseFlush = baseNext ? path.flushMask : 0u;
@@ -1985,7 +2083,7 @@ index aaf5230a..5e4cc80a 100644
      const uint32_t mask = baseFlush | curFlush;
      if (!mask) {
        Latch l{};
-@@ -532,7 +559,7 @@ class Flipper {
+@@ -532,7 +590,7 @@ class Flipper {
      vsyncOn();
      if (baseNext) programBase(*baseNext);
      if (curNext && curFlush) {
@@ -1994,7 +2092,7 @@ index aaf5230a..5e4cc80a 100644
        cursorProgrammed = *curNext;
        cursorProgrammed.dirtyPixels = false;
        cursorProgrammedValid = true;
-@@ -612,10 +639,10 @@ class Flipper {
+@@ -612,10 +670,10 @@ class Flipper {
      if (!(f & smmu::kFsrFaults)) return;
      if (++st.smmuFaults <= 8 || st.smmuFaults % 1000 == 0)
        hw.note("SMMU fault %s: fsr %08x far %08x%08x fsynr0 %08x (%llu so far): cleared, the frame stays", where, f,
@@ -2007,7 +2105,7 @@ index aaf5230a..5e4cc80a 100644
    }
    void noteLatchTimeout(const Latch &l, const char *what)
    {
-@@ -636,7 +663,7 @@ class Flipper {
+@@ -636,7 +694,7 @@ class Flipper {
        hw.note("B1b: not flippable: %s", path.why);
        return false;
      }
@@ -2016,7 +2114,7 @@ index aaf5230a..5e4cc80a 100644
      for (unsigned i = 0; i < path.count && scaleReady; ++i) {
        const PipeState &ps = path.pipe[i];
        scaleReady = kPipes[ps.pipe].vig && !ps.multirect && !ps.offset[0] &&
-@@ -660,9 +687,9 @@ class Flipper {
+@@ -660,9 +718,9 @@ class Flipper {
      const uint32_t f0 = frames();
      hw.sleepMs(20);
      const uint32_t status = hw.rd(kMdp + kTopIntrStatus), f1 = frames();
@@ -2028,7 +2126,7 @@ index aaf5230a..5e4cc80a 100644
      if (baseEn) writeEn(baseEn);
      char list[64];
      size_t n = 0;
-@@ -674,9 +701,9 @@ class Flipper {
+@@ -674,9 +732,9 @@ class Flipper {
              "enable off, underrun %s), mdss status %08x%s; intf1 frames %u -> %u%s",
              list, path.ctl, path.flushMask, cfg.flush ? " (sm8750-dpu-flush)" : "", path.alpha ? "on: cleared while a surface is shown" : "off",
              foundIntrEn, intrEn, status, rawLatch ? "latches" : "does NOT latch (underruns enabled to latch)",
@@ -2040,7 +2138,7 @@ index aaf5230a..5e4cc80a 100644
        hw.note("B1b: an underrun before any flip: the ladder's underrun check would mean nothing; stopped");
        return false;
      }
-@@ -731,69 +758,69 @@ class Flipper {
+@@ -731,69 +789,69 @@ class Flipper {
    {
      SmmuIo io{hw};
      const uint32_t idr0 = io.rd(smmu::kIdr0), idr2 = io.rd(smmu::kIdr2);
@@ -2141,7 +2239,7 @@ index aaf5230a..5e4cc80a 100644
        return false;
      }
      return true;
-@@ -818,7 +845,7 @@ class Flipper {
+@@ -818,7 +876,7 @@ class Flipper {
        n.result = kSm8750DpuFlipSize;
      if (n.result != kSm8750DpuFlipShown) return n;
      n.bytes = (uint64_t(c.height) - 1) * c.rowBytes + uint64_t(c.width) * 4;
@@ -2150,7 +2248,7 @@ index aaf5230a..5e4cc80a 100644
        n.result = kSm8750DpuFlipSize;
      return n;
    }
-@@ -826,21 +853,21 @@ class Flipper {
+@@ -826,21 +884,21 @@ class Flipper {
    void unmap(unsigned s)
    {
      SmmuIo io{hw};
@@ -2182,7 +2280,7 @@ index aaf5230a..5e4cc80a 100644
        return false;
      }
      return true;
-@@ -848,16 +875,16 @@ class Flipper {
+@@ -848,16 +906,16 @@ class Flipper {
    void unmapCursor(unsigned s)
    {
      SmmuIo io{hw};
@@ -2203,7 +2301,7 @@ index aaf5230a..5e4cc80a 100644
        hw.note("flip 3: no test buffer");
        return false;
      }
-@@ -869,10 +896,10 @@ class Flipper {
+@@ -869,10 +927,10 @@ class Flipper {
      }
      slots.take(0, cookie, nullptr, cookie, count);
      slots.pending = 0;
@@ -2216,7 +2314,7 @@ index aaf5230a..5e4cc80a 100644
              cfg.holdMs);
      if (!a.ok || (f & smmu::kFsrFaults) || (cfg.underrun && u)) {
        revert(!a.ok ? "the test pattern did not latch" : (f & smmu::kFsrFaults) ? "an SMMU fault on the test pattern" : "an underrun on the test pattern");
-@@ -911,7 +938,7 @@ class Flipper {
+@@ -911,7 +969,7 @@ class Flipper {
    {
      st.windowStartUs = hw.nowUs();
      if (!pages) {
@@ -2225,7 +2323,7 @@ index aaf5230a..5e4cc80a 100644
        return false;
      }
      if (!setup(s)) return false;
-@@ -984,7 +1011,7 @@ class Flipper {
+@@ -984,7 +1042,7 @@ class Flipper {
        return kSm8750DpuFlipShown;
      }
      const int64_t gx = int64_t(c.panelX) + c.glyphX, gy = int64_t(c.panelY) + c.glyphY;
@@ -2234,7 +2332,7 @@ index aaf5230a..5e4cc80a 100644
        out.apply = true;
        return kSm8750DpuFlipShown;
      }
-@@ -997,7 +1024,7 @@ class Flipper {
+@@ -997,7 +1055,7 @@ class Flipper {
      const uint64_t length = hw.surfaceLength(cr);
      const bool spanFits = c.offset <= length && need.bytes <= length - c.offset;
      if (cs >= 0 && (length != cursorBackingBytes[cs] || !spanFits)) return kSm8750DpuFlipSize;
@@ -2243,7 +2341,7 @@ index aaf5230a..5e4cc80a 100644
      if (cs < 0) {
        cs = cursorSlots.victim();
        if (cs < 0) return kSm8750DpuFlipSlots;
-@@ -1005,7 +1032,7 @@ class Flipper {
+@@ -1005,7 +1063,7 @@ class Flipper {
        unsigned count = 0;
        void *cookie = nullptr;
        const char *why = "?";
@@ -2252,7 +2350,7 @@ index aaf5230a..5e4cc80a 100644
          hw.note("cursor: a %llux%llu surface not mapped: %s", (unsigned long long)c.width, (unsigned long long)c.height, why);
          return kSm8750DpuFlipMemory;
        }
-@@ -1026,12 +1053,12 @@ class Flipper {
+@@ -1026,12 +1084,12 @@ class Flipper {
      const uint64_t cleanOff = c.offset + uint64_t(c.glyphY) * c.rowBytes;
      const uint64_t cleanLen = (uint64_t(c.glyphH) - 1) * c.rowBytes + uint64_t(c.glyphX + c.glyphW) * 4;
      const uint64_t cleanStart = hw.nowUs();
@@ -2268,7 +2366,7 @@ index aaf5230a..5e4cc80a 100644
                                c.glyphX, c.glyphY, c.glyphW, c.glyphH, dirtyPixels);
      out.apply = true;
      out.slot = out.target.visible() ? cs : -1;
-@@ -1094,13 +1121,13 @@ class Flipper {
+@@ -1094,13 +1152,13 @@ class Flipper {
      const uint64_t t0 = hw.nowUs();
      r.latchUs = r.workUs = 0;
      if (state != State::ready) return refuse(r, kSm8750DpuFlipOff);
@@ -2286,7 +2384,7 @@ index aaf5230a..5e4cc80a 100644
      }
      for (unsigned i = 0; i < smmu::kSlots; ++i)
        if (slots.slot[i].key == r.surface && slots.slot[i].key2 != r.memory) cleanEpochs[i] = {};
-@@ -1112,7 +1139,7 @@ class Flipper {
+@@ -1112,7 +1170,7 @@ class Flipper {
        ++st.cleanReasons[unsigned(CleanReason::backing)];
        return refuse(r, kSm8750DpuFlipSize);
      }
@@ -2295,7 +2393,7 @@ index aaf5230a..5e4cc80a 100644
        return refuse(r, kSm8750DpuFlipSize);
      uint64_t mapUs = 0;
      bool mapped = false;
-@@ -1123,7 +1150,7 @@ class Flipper {
+@@ -1123,7 +1181,7 @@ class Flipper {
        unsigned count = 0;
        void *cookie = nullptr;
        const char *why = "?";
@@ -2304,7 +2402,7 @@ index aaf5230a..5e4cc80a 100644
          hw.note("flip: a %llux%llu surface not mapped: %s", (unsigned long long)r.width, (unsigned long long)r.height, why);
          return refuse(r, kSm8750DpuFlipMemory);
        }
-@@ -1150,8 +1177,12 @@ class Flipper {
+@@ -1150,8 +1208,12 @@ class Flipper {
      const uint64_t cleanUs = hw.nowUs() - c0;
      PreparedCursor pc{};
      const uint32_t curErr = prepareCursor(r.cursor, pc, false);
@@ -2319,7 +2417,7 @@ index aaf5230a..5e4cc80a 100644
      const bool baseChanged = !(s == slots.shown && sameTarget(current, t) && programmedValid && sameTarget(programmed, t));
      const bool curNewProgram = pc.apply && (!cursorProgrammedValid || !cursorProgrammed.sameGeometry(pc.target) ||
                                              cursorSlots.pending >= 0);
-@@ -1254,6 +1285,67 @@ class Flipper {
+@@ -1254,6 +1316,67 @@ class Flipper {
      return r.surface ? flipSurface(r, producerComplete) : toBoot(r);
    }
  
@@ -2387,7 +2485,7 @@ index aaf5230a..5e4cc80a 100644
    // The watch while a surface is shown (the caller's thread, every cfg.watchS): faults and underruns are told and counted. Also the
    // summary.
    void watch()
-@@ -1363,7 +1455,7 @@ class Flipper {
+@@ -1363,7 +1486,7 @@ class Flipper {
      state = State::failed;
      failure = why;
    }
@@ -2396,7 +2494,7 @@ index aaf5230a..5e4cc80a 100644
    void revert(const char *why)
    {
      hw.note("revert: %s: the pipes back to the boot framebuffer", why);
-@@ -1396,18 +1488,19 @@ class Flipper {
+@@ -1396,18 +1519,19 @@ class Flipper {
        vblankKeepFrames = 0;
        vblank.disable();
        intrEn = baseEn;
@@ -2445,7 +2543,7 @@ index ac70cede..c8fa583a 100644
  // Serializes timing and PCC transactions with flips.
  IOLock *flipTransactionLock();
 diff --git a/drivers/soc/display/Sm8750Dpu/DpuHw.h b/drivers/soc/display/Sm8750Dpu/DpuHw.h
-index 2c748e48..ef9ec385 100644
+index 2c748e48..95cd4899 100644
 --- a/drivers/soc/display/Sm8750Dpu/DpuHw.h
 +++ b/drivers/soc/display/Sm8750Dpu/DpuHw.h
 @@ -44,7 +44,7 @@ constexpr uint32_t kMdssHwVersion = 0x00, kMdssIntrStatus = 0x10;   // msm msm_m
@@ -2466,15 +2564,27 @@ index 2c748e48..ef9ec385 100644
  // DSC 1.2 cores dce_0..3 at 0x80000 + 0x1000 n, two encoders each (msm dpu_hw_dsc_1_2.c): common MAIN_CNF +0 (bit 0 split panel,
  // bit 1 multiplex, 8:7 active slices per encoder); encoder n at +0x100 / +0x200: DF_CTRL +0 (bit 9 video), MAIN_CONF +0x30 (bpc 3:0,
  // bpp<<4 at 19:10, block prediction bit 20, minor version 31:28), PICTURE_SIZE +0x34 (h<<16|w), SLICE_SIZE +0x38 (h<<16|w);
-@@ -144,7 +144,7 @@ constexpr unsigned kIntfCount = 4;
+@@ -144,9 +144,10 @@ constexpr unsigned kIntfCount = 4;
  constexpr uint32_t kIntfEn = 0x000, kIntfConfig = 0x004, kIntfHsyncCtl = 0x008, kIntfVsyncPeriod = 0x00c, kIntfVsyncWidth = 0x014,
                     kIntfDispVStart = 0x01c, kIntfDispVEnd = 0x024, kIntfActVStart = 0x02c, kIntfActVEnd = 0x034,
                     kIntfDispHctl = 0x03c, kIntfActHctl = 0x040, kIntfBorder = 0x044, kIntfUnderflowColor = 0x048,
 -                   kIntfHsyncSkew = 0x04c, kIntfPolarity = 0x050, kIntfConfig2 = 0x060, kIntfDataHctl = 0x064,
 +                   kIntfHsyncSkew = 0x04c, kIntfPolarity = 0x050, kIntfConfig2 = 0x060, kIntfDataHctl = 0x064, kIntfActDataHctl = 0x068,
                     kIntfPanelFormat = 0x090, kIntfCountEn = 0x0a8, kIntfFrameCount = 0x0ac, kIntfLineCount = 0x0b0,
-                    kIntfProgFetch = 0x170, kIntfMux = 0x25c, kIntfStatus = 0x26c, kIntfAvrControl = 0x270, kIntfIntrEn = 0x1c0,
+-                   kIntfProgFetch = 0x170, kIntfMux = 0x25c, kIntfStatus = 0x26c, kIntfAvrControl = 0x270, kIntfIntrEn = 0x1c0,
++                   kIntfProgFetch = 0x170, kIntfMux = 0x25c, kIntfStatus = 0x26c, kIntfAvrControl = 0x270,
++                   kIntfAvrMode = 0x274, kIntfAvrVtotal = 0x27c, kIntfIntrEn = 0x1c0,
                     kIntfIntrStatus = 0x1c4;
+ // INTF_CONFIG2 bit 0 wide bus, bit 4 data HCTL, bit 12 DSC data compression.
+ 
+@@ -156,6 +157,7 @@ constexpr uint32_t kIntfEn = 0x000, kIntfConfig = 0x004, kIntfHsyncCtl = 0x008,
+ // (htotal - 1); with a bonded pair each controller has half the horizontal timing, with DSC the active part compressed while the porches stay
+ // (msm dsi_timing_setup): so front porch = TOTAL.h + 1 - ACTIVE_H.end, and vfp = TOTAL.v + 1 - ACTIVE_V.end.
+ constexpr uint32_t kDsiHwVersion = 0x000, kDsiCtrl = 0x004, kDsiStatus0 = 0x008, kDsiFifoStatus = 0x00c, kDsiVidCfg0 = 0x010,
++                   kDsiVidAvr = 1u << 29,
+                    kDsiVidCfg1 = 0x020, kDsiActiveH = 0x024, kDsiActiveV = 0x028, kDsiTotal = 0x02c, kDsiActiveHsync = 0x030,
+                    kDsiVsyncHpos = 0x034, kDsiVsyncVpos = 0x038, kDsiLaneStatus = 0x0a8, kDsiLaneCtrl = 0x0ac,
+                    kDsiErrIntMask0 = 0x10c, kDsiIntrCtrl = 0x110, kDsiClkCtrl = 0x11c, kDsiClkStatus = 0x120,
 diff --git a/drivers/soc/display/Sm8750Dpu/DpuSlices.cpp b/drivers/soc/display/Sm8750Dpu/DpuSlices.cpp
 index 87a033c4..eb220fdf 100644
 --- a/drivers/soc/display/Sm8750Dpu/DpuSlices.cpp
@@ -2927,7 +3037,7 @@ index 185da211..a1617402 100644
    },
    "vtable": {
 diff --git a/drivers/soc/dp/DpEdid.h b/drivers/soc/dp/DpEdid.h
-index efd4815c..1fb40d4c 100644
+index efd4815c..2c170125 100644
 --- a/drivers/soc/dp/DpEdid.h
 +++ b/drivers/soc/dp/DpEdid.h
 @@ -1,10 +1,10 @@
@@ -2986,7 +3096,7 @@ index efd4815c..1fb40d4c 100644
  };
  
  struct EdidTile {
-@@ -79,6 +75,7 @@ struct EdidTile {
+@@ -79,13 +75,18 @@ struct EdidTile {
    uint8_t topologyId[9]{};
  
    constexpr bool multiTile() const { return columns > 1 || rows > 1; }
@@ -2994,8 +3104,9 @@ index efd4815c..1fb40d4c 100644
  };
  
  struct EdidInfo {
-@@ -86,6 +83,10 @@ struct EdidInfo {
-   static constexpr size_t kMaxModes = 4 + (kEdidMaxBlocks - 1) * 6 + 8;
+   // Four base DTDs, up to six per extension, and one entry per supported VIC.
+-  static constexpr size_t kMaxModes = 4 + (kEdidMaxBlocks - 1) * 6 + 8;
++  static constexpr size_t kMaxModes = 64;
    char manufacturer[4]{};
    uint16_t productCode = 0;
 +  uint32_t serial = 0;
@@ -3020,7 +3131,39 @@ index efd4815c..1fb40d4c 100644
  };
  
  enum class EdidStatus : uint8_t {
-@@ -175,7 +178,7 @@ inline EdidStatus appendSvd(EdidInfo &info, uint8_t svd)
+@@ -152,7 +155,8 @@ inline EdidStatus appendDtd(EdidInfo &info, const uint8_t *dtd)
+     uint16_t((dtd[10] >> 4) | ((dtd[11] & 0x0c) << 2)), uint16_t((dtd[10] & 0x0f) | ((dtd[11] & 3) << 4)),
+     separateSync && (dtd[17] & 2), separateSync && (dtd[17] & 4), separateSync, bool(dtd[17] & 0x80),
+   };
+-  if (!validDpTiming(timing) || info.modeCount == EdidInfo::kMaxModes) return EdidStatus::BadTiming;
++  if (!validDpTiming(timing)) return EdidStatus::BadTiming;
++  if (info.modeCount == EdidInfo::kMaxModes) return EdidStatus::Ok;
+   info.modes[info.modeCount++] = {timing, 0};
+   return EdidStatus::Ok;
+ }
+@@ -161,12 +165,21 @@ inline EdidStatus appendDtd(EdidInfo &info, const uint8_t *dtd)
+ constexpr DpTiming vicTiming(uint8_t vic)
+ {
+   switch (vic) {
++    case 4: return {74250, 1280, 370, 110, 40, 720, 30, 5, 5, true, true};
+     case 16: return {148500, 1920, 280, 88, 44, 1080, 45, 4, 5, true, true};
++    case 19: return {74250, 1280, 700, 440, 40, 720, 30, 5, 5, true, true};
++    case 31: return {148500, 1920, 720, 528, 44, 1080, 45, 4, 5, true, true};
++    case 47: return {148500, 1280, 370, 110, 40, 720, 30, 5, 5, true, true};
++    case 63: return {297000, 1920, 280, 88, 44, 1080, 45, 4, 5, true, true};
++    case 64: return {297000, 1920, 720, 528, 44, 1080, 45, 4, 5, true, true};
+     case 93: return {297000, 3840, 1660, 1276, 88, 2160, 90, 8, 10, true, true};
+     case 94: return {297000, 3840, 1440, 1056, 88, 2160, 90, 8, 10, true, true};
+     case 95: case 105: return {297000, 3840, 560, 176, 88, 2160, 90, 8, 10, true, true};
++    case 96: case 106: return {594000, 3840, 1440, 1056, 88, 2160, 90, 8, 10, true, true};
+     case 97: case 107: return {594000, 3840, 560, 176, 88, 2160, 90, 8, 10, true, true};
+     case 98: return {297000, 4096, 1404, 1020, 88, 2160, 90, 8, 10, true, true};
++    case 100: return {297000, 4096, 304, 88, 88, 2160, 90, 8, 10, true, true};
++    case 102: return {594000, 4096, 304, 88, 88, 2160, 90, 8, 10, true, true};
+     default: return {};
+   }
+ }
+@@ -175,15 +188,13 @@ inline EdidStatus appendSvd(EdidInfo &info, uint8_t svd)
  {
    const bool native = svd >= 129 && svd <= 192;
    const uint8_t vic = native ? uint8_t(svd & 0x7f) : svd;
@@ -3029,7 +3172,16 @@ index efd4815c..1fb40d4c 100644
    if (native) info.nativeVicBits |= uint64_t{1} << (vic - 1);
    if (info.hasVic(vic)) return EdidStatus::Ok;
    info.vicBits[vic / 32] |= uint32_t{1} << (vic % 32);
-@@ -219,6 +222,7 @@ inline EdidStatus parseCta(EdidInfo &info, const uint8_t *block)
+   const DpTiming timing = vicTiming(vic);
+-  if (timing.pixelKhz) {
+-    if (info.modeCount == EdidInfo::kMaxModes) return EdidStatus::BadExtension;
++  if (timing.pixelKhz && info.modeCount < EdidInfo::kMaxModes)
+     info.modes[info.modeCount++] = {timing, vic};
+-  }
+   return EdidStatus::Ok;
+ }
+ 
+@@ -219,6 +230,7 @@ inline EdidStatus parseCta(EdidInfo &info, const uint8_t *block)
    const unsigned revision = block[1];
    const size_t start = block[2];
    if (!revision || revision > 3 || (revision == 1 && block[3])) return EdidStatus::BadExtension;
@@ -3037,7 +3189,7 @@ index efd4815c..1fb40d4c 100644
    if (!start) return allZero(block + 4, end - 4) ? EdidStatus::Ok : EdidStatus::BadExtension;
    if (start < 4 || start > end) return EdidStatus::BadExtension;
  
-@@ -231,7 +235,6 @@ inline EdidStatus parseCta(EdidInfo &info, const uint8_t *block)
+@@ -231,7 +243,6 @@ inline EdidStatus parseCta(EdidInfo &info, const uint8_t *block)
      }
      offset += kDescriptorBytes;
    }
@@ -3045,7 +3197,7 @@ index efd4815c..1fb40d4c 100644
  
    // Revisions 1 and 2 reserve the area before the DTDs. Revision 3 frames it as data blocks.
    if (revision < 3) return allZero(block + 4, start - 4) ? EdidStatus::Ok : EdidStatus::BadExtension;
-@@ -241,6 +244,7 @@ inline EdidStatus parseCta(EdidInfo &info, const uint8_t *block)
+@@ -241,6 +252,7 @@ inline EdidStatus parseCta(EdidInfo &info, const uint8_t *block)
      const size_t length = header & 31;
      const unsigned tag = header >> 5;
      if (!length || length > start - offset || !tag) return EdidStatus::BadExtension;
@@ -3053,7 +3205,49 @@ index efd4815c..1fb40d4c 100644
      if (tag == 2) {
        for (size_t i = 0; i < length; ++i) {
          const EdidStatus status = appendSvd(info, block[offset + i]);
-@@ -335,7 +339,7 @@ inline EdidStatus parseEdid(const uint8_t *bytes, size_t length, EdidInfo &info)
+@@ -267,7 +279,8 @@ inline EdidStatus appendDisplayIdTiming(EdidInfo &info, const uint8_t *dtd, bool
+     uint16_t((le16(dtd + 16) & 0x7fff) + 1), uint16_t(le16(dtd + 18) + 1),
+     bool(dtd[9] & 0x80), bool(dtd[17] & 0x80), true, bool(dtd[3] & 0x10),
+   };
+-  if (!validDpTiming(timing) || info.modeCount == EdidInfo::kMaxModes) return EdidStatus::BadTiming;
++  if (!validDpTiming(timing)) return EdidStatus::BadTiming;
++  if (info.modeCount == EdidInfo::kMaxModes) return EdidStatus::Ok;
+   const bool y420 = type7 && revision >= 2 && (dtd[3] & 0x80);
+   info.modes[info.modeCount++] = {timing, 0, !y420};
+   return EdidStatus::Ok;
+@@ -324,6 +337,31 @@ inline EdidStatus parseDisplayId(EdidInfo &info, const uint8_t *block)
+ } // namespace edid_detail
+ 
+ // Expects exactly the declared blocks, including the base. Clears info on every failure.
++inline void appendStandardTimings(EdidInfo &info, const uint8_t *base)
++{
++  for (size_t i = 0; i < 8; ++i) {
++    const uint8_t b0 = base[38 + i * 2], b1 = base[39 + i * 2];
++    if ((b0 == 0x01 && b1 == 0x01) || b0 == 0) continue;
++    const uint16_t width = uint16_t((unsigned(b0) + 31) * 8);
++    const unsigned aspect = (b1 >> 6) & 3;
++    const uint16_t height = aspect == 0 ? uint16_t(width * 10 / 16) :
++                            aspect == 1 ? uint16_t(width * 3 / 4) :
++                            aspect == 2 ? uint16_t(width * 4 / 5) :
++                                          uint16_t(width * 9 / 16);
++    if (width < 1280 || height < 720) continue;
++    const uint32_t hz = uint32_t(b1 & 0x3f) + 60;
++    const uint16_t hBlank = 160, hFront = 48, hSync = 32;
++    const uint16_t vFront = 3;
++    const uint16_t vSync = aspect == 1 ? 4 : aspect == 3 ? 5 : aspect == 0 ? 6 : 7;
++    const uint16_t vBack = height / 35 > 6 ? uint16_t(height / 35) : uint16_t(6);
++    const uint16_t vBlank = uint16_t(vFront + vSync + vBack);
++    const uint32_t pixelKhz = uint32_t((uint64_t(width + hBlank) * (height + vBlank) * hz + 500) / 1000);
++    const DpTiming timing{pixelKhz, width, hBlank, hFront, hSync, height, vBlank, vFront, vSync, true, false};
++    if (validDpTiming(timing) && info.modeCount < EdidInfo::kMaxModes)
++      info.modes[info.modeCount++] = {timing, 0xfe};
++  }
++}
++
+ inline EdidStatus parseEdid(const uint8_t *bytes, size_t length, EdidInfo &info)
+ {
+   using namespace edid_detail;
+@@ -335,7 +373,7 @@ inline EdidStatus parseEdid(const uint8_t *bytes, size_t length, EdidInfo &info)
    if (!edidHeaderOk(bytes)) return EdidStatus::BadHeader;
    for (size_t offset = 0; offset < length; offset += kEdidBlockBytes)
      if (!edidChecksumOk(bytes + offset)) return EdidStatus::BadChecksum;
@@ -3062,7 +3256,7 @@ index efd4815c..1fb40d4c 100644
  
    EdidInfo parsed;
    const unsigned pnp = (unsigned(bytes[8]) << 8) | bytes[9];
-@@ -346,6 +350,9 @@ inline EdidStatus parseEdid(const uint8_t *bytes, size_t length, EdidInfo &info)
+@@ -346,6 +384,9 @@ inline EdidStatus parseEdid(const uint8_t *bytes, size_t length, EdidInfo &info)
      parsed.manufacturer[i] = char('A' + letter - 1);
    }
    parsed.productCode = le16(bytes + 10);
@@ -3072,7 +3266,7 @@ index efd4815c..1fb40d4c 100644
    if (bytes[21] && bytes[22]) {
      parsed.widthMm = uint16_t(bytes[21] * 10);
      parsed.heightMm = uint16_t(bytes[22] * 10);
-@@ -353,7 +360,12 @@ inline EdidStatus parseEdid(const uint8_t *bytes, size_t length, EdidInfo &info)
+@@ -353,7 +394,12 @@ inline EdidStatus parseEdid(const uint8_t *bytes, size_t length, EdidInfo &info)
    parsed.extensionCount = bytes[126];
    for (size_t i = 0; i < 4; ++i) {
      const uint8_t *descriptor = bytes + 54 + i * kDescriptorBytes;
@@ -3086,7 +3280,12 @@ index efd4815c..1fb40d4c 100644
      const EdidStatus status = appendDtd(parsed, descriptor);
      if (status != EdidStatus::Ok) return status;
    }
-@@ -382,17 +394,4 @@ inline EdidStatus parseEdid(const uint8_t *bytes, size_t length, EdidInfo &info)
+@@ -378,21 +424,9 @@ inline EdidStatus parseEdid(const uint8_t *bytes, size_t length, EdidInfo &info)
+     if (status != EdidStatus::Ok) return status;
+   }
+   if (displayIdSectionsLeft) return EdidStatus::BadExtension;
++  appendStandardTimings(parsed, bytes);
+   info = parsed;
    return EdidStatus::Ok;
  }
  
@@ -3187,7 +3386,7 @@ index 8f114d75..bc054b1b 100644
    }
    return table;
 diff --git a/drivers/soc/dp/DpHotplug.h b/drivers/soc/dp/DpHotplug.h
-index 427fae91..5e413c3f 100644
+index 427fae91..41db3446 100644
 --- a/drivers/soc/dp/DpHotplug.h
 +++ b/drivers/soc/dp/DpHotplug.h
 @@ -1,6 +1,6 @@
@@ -3246,13 +3445,16 @@ index 427fae91..5e413c3f 100644
  // to a complete I2C-over-AUX read; Ack promises the full chunk. teardown clears
  // adapter state after any attempted plug, including failed AUX probes and partially started streams.
  class DpHotplug {
-@@ -54,37 +37,34 @@ class DpHotplug {
+@@ -54,37 +37,37 @@ class DpHotplug {
    DpHotplugStatus status() const { return status_; }
    DpLink link() const { return link_; }
    const DpExternalModes &modes() const { return modes_; }
 -  // The service vector is diagnostic. This model handles topology and link status.
 -  const DpHpdIrq &lastIrq() const { return lastIrq_; }
 +  size_t mode() const { return mode_; }   // the one streaming, an index of modes()
++  unsigned pinLanes() const { return pinLanes_; }
++  const DpReceiverCaps &caps() const { return caps_; }
++  const DpTrainResult &lastTrain() const { return train_; }
 +  const EdidInfo &edid() const { return edid_; }
 +  // What the sink said after the last pulse, DPCD 0x200 on.
 +  const uint8_t (&sinkStatus() const)[kDpSinkStatusBytes] { return sinkStatus_; }
@@ -3302,7 +3504,7 @@ index 427fae91..5e413c3f 100644
    }
  
   private:
-@@ -92,14 +72,11 @@ class DpHotplug {
+@@ -92,14 +75,12 @@ class DpHotplug {
    unsigned pinLanes_ = 0;
    DpLink link_{};
    DpExternalModes modes_{};
@@ -3317,17 +3519,19 @@ index 427fae91..5e413c3f 100644
 -    if (!sinks) return DpHotplugStatus::NoSink;
 -    return sinks == 1 ? DpHotplugStatus::Active : DpHotplugStatus::UnsupportedTopology;
 -  }
++  DpTrainResult train_{DpTrainStatus::InvalidPinLanes, DpAuxStatus::Ack, {}};
 +  uint8_t sinkStatus_[kDpSinkStatusBytes]{};
  
    template <typename Io>
    void disconnect(Io &io)
-@@ -107,61 +84,99 @@ class DpHotplug {
+@@ -107,61 +88,103 @@ class DpHotplug {
      const bool wasActive = status_ == DpHotplugStatus::Active;
      link_ = {};
      modes_ = {};
 +    mode_ = 0;
 +    edid_ = {};
      caps_ = {};
++    train_ = {DpTrainStatus::InvalidPinLanes, DpAuxStatus::Ack, {}};
 +    for (uint8_t &byte : sinkStatus_) byte = 0;
      status_ = DpHotplugStatus::Disconnected;
      pinLanes_ = 0;
@@ -3421,6 +3625,7 @@ index 427fae91..5e413c3f 100644
 +    DpReceiverCaps caps;
 +    DpAuxStatus aux;
 +    if (!dp_train_detail::readReceiverCaps(io, caps, aux)) return DpHotplugStatus::TrainFailed;
++    caps_ = caps;
 +    if (caps.hasSinkCount()) {
 +      uint8_t count = 0;
 +      if (io.auxRead(kDpSinkCount, &count, 1) != DpAuxStatus::Ack) return DpHotplugStatus::TrainFailed;
@@ -3431,7 +3636,9 @@ index 427fae91..5e413c3f 100644
 -    if (parseEdid(bytes, length, edid) != EdidStatus::Ok) return DpHotplugStatus::BadEdid;
 +    const DpHotplugStatus read = readDisplay(io, edid);
 +    if (read != DpHotplugStatus::Active) return read;
++    edid_ = edid;
      const DpTrainResult training = dp_train_detail::trainWithCaps(io, pinLanes_, caps);
++    train_ = training;
      if (training.status != DpTrainStatus::Trained) return DpHotplugStatus::TrainFailed;
  
      const DpExternalModes modes = buildDpExternalModes(edid, training.link, DpPixelFormat::Rgb8);
@@ -3481,7 +3688,7 @@ index 1095ef6b..30804409 100644
  constexpr uint32_t kRateRbr = 1620, kRateHbr = 2700, kRateHbr2 = 5400, kRateMaxMbps = 8100;
  
 diff --git a/drivers/soc/dp/DpLinkTrain.h b/drivers/soc/dp/DpLinkTrain.h
-index 908ac143..b21fbf4b 100644
+index 908ac143..b2a54fc9 100644
 --- a/drivers/soc/dp/DpLinkTrain.h
 +++ b/drivers/soc/dp/DpLinkTrain.h
 @@ -1,6 +1,6 @@
@@ -3492,7 +3699,16 @@ index 908ac143..b21fbf4b 100644
  #pragma once
  #include "DpEdid.h"
  
-@@ -176,7 +176,7 @@ struct TrainAttempt {
+@@ -92,6 +92,8 @@ struct DpTrainResult {
+   unsigned attempts = 0;
+   bool enhancedFraming = false;
+   bool downspread = false;
++  bool hbr3Tried = false;
++  DpTrainStatus hbr3Status = DpTrainStatus::Trained;
+ };
+ 
+ namespace dp_train_detail {
+@@ -176,7 +178,7 @@ struct TrainAttempt {
  
    bool setDrive()
    {
@@ -3501,7 +3717,18 @@ index 908ac143..b21fbf4b 100644
    }
  
    DpTrainStatus adjustDrive(DpDrive next)
-@@ -274,7 +274,7 @@ DpTrainResult trainWithCaps(Io &io, unsigned pinLanes, const DpReceiverCaps &cap
+@@ -264,6 +266,10 @@ DpTrainResult trainWithCaps(Io &io, unsigned pinLanes, const DpReceiverCaps &cap
+       result.link = {rate, lanes};
+       ++result.attempts;
+       result.status = TrainAttempt<Io>{io, result, caps}.run();
++      if (rate == kDpHbr3Khz && !result.hbr3Tried) {
++        result.hbr3Tried = true;
++        result.hbr3Status = result.status;
++      }
+       if (result.status != DpTrainStatus::ClockRecoveryFailed &&
+           result.status != DpTrainStatus::ChannelEqualizationFailed) return result;
+     }
+@@ -274,7 +280,7 @@ DpTrainResult trainWithCaps(Io &io, unsigned pinLanes, const DpReceiverCaps &cap
  } // namespace dp_train_detail
  
  // Io supplies auxRead/auxWrite(addr, buf, len) returning DpAuxStatus (Ack means
@@ -3510,7 +3737,7 @@ index 908ac143..b21fbf4b 100644
  // setPattern(DpTrainingPattern) and delayUs(us). The adapter owns power and timing
  // prerequisites. The model trains one upstream link up to the board's HBR3.
  template <typename Io>
-@@ -290,51 +290,4 @@ DpTrainResult trainDpLink(Io &io, unsigned pinLanes)
+@@ -290,51 +296,4 @@ DpTrainResult trainDpLink(Io &io, unsigned pinLanes)
    return dp_train_detail::trainWithCaps(io, pinLanes, caps);
  }
  
@@ -4078,7 +4305,7 @@ index 7106da4b..eb470ce0 100644
  source drivers/phy/qualcomm/phy-qcom-qmp-combo.c 478042ca6c7f75251b64228d5a4669c377c12e09ea1c83f1d3dd48825f02f083
  source drivers/phy/qualcomm/phy-qcom-qmp-dp-phy-v6.h 6db2c0f7e6c8f3790b104fd17b81eb4dd696f59beb229553c4f38a9e7a05a6c9
 diff --git a/drivers/soc/usb/host/Sm8750UsbHost/Sm8750UsbHost.cpp b/drivers/soc/usb/host/Sm8750UsbHost/Sm8750UsbHost.cpp
-index ea013677..f138a65a 100644
+index ea013677..47f61c19 100644
 --- a/drivers/soc/usb/host/Sm8750UsbHost/Sm8750UsbHost.cpp
 +++ b/drivers/soc/usb/host/Sm8750UsbHost/Sm8750UsbHost.cpp
 @@ -79,7 +79,14 @@
@@ -4293,13 +4520,27 @@ index ea013677..f138a65a 100644
      // Messages from the relay.
      RelayMessage msg;
      while (rxPop(msg)) {
-+      dpport::PortNotification dpNote;
-+      if (dpport::decodePort(msg.data, msg.length, dpNote))
-+        gPortDisplay.pins.take(dpNote);
++      dpport::PortNotification dpNote{};
++      const bool hasDp = dpport::decodePort(msg.data, msg.length, dpNote);
++      if (hasDp) gPortDisplay.pins.take(dpNote);
        const PortNotification p = decodePort(msg.data, msg.length);
        if (!p.ok || p.port != 0) continue;
        w.panSeen = true;
-@@ -2108,6 +2176,41 @@ void portManager(IOService *self)
+@@ -2059,9 +2127,11 @@ void portManager(IOService *self)
+       viewDirty = true;
+       if ((p.orientation != lastPan[0] || p.mux != lastPan[1] || uint8_t(p.svid) != lastPan[2]) || panLogged < 4) {
+         panLogged++;
+-        note("port: notification: port %u, orientation %u (%s), mux %u (%s), SVID %#06x%s, %u bytes", p.port, p.orientation,
++        const char pinCh = hasDp && dpNote.pin >= 1 && dpNote.pin <= 6 ? char('A' + dpNote.pin - 1) : '-';
++        note("port: notification: port %u, orientation %u (%s), mux %u (%s), SVID %#06x%s, pin %u(%c), hpd %u, %u bytes", p.port, p.orientation,
+              portOrientation(p.orientation) == 0 ? "normal" : portOrientation(p.orientation) == 1 ? "reverse" : "none", p.mux, muxName(p.mux),
+-             p.svid, p.svid == kSvidDp ? " (DisplayPort: B8)" : "", msg.length);
++             p.svid, p.svid == kSvidDp ? " (DisplayPort: B8)" : "", hasDp ? unsigned(dpNote.pin) : 0u, pinCh,
++             hasDp ? unsigned(dpNote.hpd) : 0u, msg.length);
+         lastPan[0] = p.orientation;
+         lastPan[1] = p.mux;
+         lastPan[2] = uint8_t(p.svid);
+@@ -2108,6 +2178,41 @@ void portManager(IOService *self)
        note("USB-C detach %u (UCSI)%s", session.detaches, gLive.active ? ": the host session ends" : "");
      }
      const bool connected = session.connected && !detached;
@@ -4341,7 +4582,7 @@ index ea013677..f138a65a 100644
      // A diagnostic request is allowed once only after CDC + ssh baseline;
      // it does not claim to have negotiated VBUS or a Type-C host partner.
      bool diagnostic = __atomic_load_n(&gLoanRequest, __ATOMIC_ACQUIRE) == 1;
-@@ -2148,7 +2251,9 @@ void portManager(IOService *self)
+@@ -2148,7 +2253,9 @@ void portManager(IOService *self)
          gNubPowerInputs.superSpeedActive = false;
          gNubPowerInputs.otgBoostLimitMa = pianousb::otgBoostMa;
          gNubPowerInputs.diagnostic = diagnostic;
@@ -4352,7 +4593,7 @@ index ea013677..f138a65a 100644
          if (!ok) {
            gLoan.returning();
            bool reclaimed = st == sm8750usb::kHoDevice;
-@@ -2201,16 +2306,54 @@ class Sm8750UsbHost : public IOService {
+@@ -2201,16 +2308,54 @@ class Sm8750UsbHost : public IOService {
    OSDeclareDefaultStructors(Sm8750UsbHost)
    void run();
    static void thread(void *self, wait_result_t);
@@ -4407,7 +4648,7 @@ index ea013677..f138a65a 100644
  // The platform's halt/restart and panic actions (IOPlatformActions.cpp; the property's number is the priority): an orderly halt or
  // restart, or a panic, during a loan is marked in the trace before the reset, so the next boot tells them from a reset of its own.
  // macOS runs the halt/restart actions at the shutdown's paging-off stage and again at the restart (IOPMrootDomain.cpp,
-@@ -2302,6 +2445,12 @@ bool Sm8750UsbHost::start(IOService *provider)
+@@ -2302,6 +2447,12 @@ bool Sm8750UsbHost::start(IOService *provider)
      setProperty(kHaltRestartAction, 1000, 32);
      registerService();   // installs the two actions; the status item finds the published trace by matching
    }
@@ -4509,9 +4750,9 @@ index b1227ac6..a92cf0ad 100644
                     descriptor=host / 'Sm8750UsbHost.json')
      abi = host / 'tooling/k27/xhci-abi.py'
      base = INPUTS / 'desktop_collection.bin'
-diff --git a/root/piano-macos/xiaomipad-8pro-macos-linux/drivers/common/include/Sm8750DpClient.h b/root/piano-macos/xiaomipad-8pro-macos-linux/drivers/common/include/Sm8750DpClient.h
+diff --git a/drivers/common/include/Sm8750DpClient.h b/drivers/common/include/Sm8750DpClient.h
 new file mode 100644
-index 0000000..4b4cfc5
+index 00000000..4b4cfc5b
 --- /dev/null
 +++ b/drivers/common/include/Sm8750DpClient.h
 @@ -0,0 +1,81 @@
@@ -4596,9 +4837,9 @@ index 0000000..4b4cfc5
 +};
 +
 +#endif
-diff --git a/root/piano-macos/xiaomipad-8pro-macos-linux/drivers/common/include/Sm8750DpuOutput.h b/root/piano-macos/xiaomipad-8pro-macos-linux/drivers/common/include/Sm8750DpuOutput.h
+diff --git a/drivers/common/include/Sm8750DpuOutput.h b/drivers/common/include/Sm8750DpuOutput.h
 new file mode 100644
-index 0000000..5b1a4d3
+index 00000000..5b1a4d34
 --- /dev/null
 +++ b/drivers/common/include/Sm8750DpuOutput.h
 @@ -0,0 +1,51 @@
@@ -4653,9 +4894,9 @@ index 0000000..5b1a4d3
 +};
 +
 +#endif
-diff --git a/root/piano-macos/xiaomipad-8pro-macos-linux/drivers/common/include/Sm8750UsbcPort.h b/root/piano-macos/xiaomipad-8pro-macos-linux/drivers/common/include/Sm8750UsbcPort.h
+diff --git a/drivers/common/include/Sm8750UsbcPort.h b/drivers/common/include/Sm8750UsbcPort.h
 new file mode 100644
-index 0000000..48925ec
+index 00000000..48925ecc
 --- /dev/null
 +++ b/drivers/common/include/Sm8750UsbcPort.h
 @@ -0,0 +1,30 @@
@@ -4689,9 +4930,9 @@ index 0000000..48925ec
 +}
 +#endif
 +#endif
-diff --git a/root/piano-macos/xiaomipad-8pro-macos-linux/drivers/common/include/Sm8750Usbss.h b/root/piano-macos/xiaomipad-8pro-macos-linux/drivers/common/include/Sm8750Usbss.h
+diff --git a/drivers/common/include/Sm8750Usbss.h b/drivers/common/include/Sm8750Usbss.h
 new file mode 100644
-index 0000000..92c0cd7
+index 00000000..92c0cd76
 --- /dev/null
 +++ b/drivers/common/include/Sm8750Usbss.h
 @@ -0,0 +1,20 @@
@@ -4715,9 +4956,9 @@ index 0000000..92c0cd7
 +}
 +#endif
 +#endif
-diff --git a/root/piano-macos/xiaomipad-8pro-macos-linux/drivers/common/include/SurfacePixels.h b/root/piano-macos/xiaomipad-8pro-macos-linux/drivers/common/include/SurfacePixels.h
+diff --git a/drivers/common/include/SurfacePixels.h b/drivers/common/include/SurfacePixels.h
 new file mode 100644
-index 0000000..4f7a425
+index 00000000..4f7a4253
 --- /dev/null
 +++ b/drivers/common/include/SurfacePixels.h
 @@ -0,0 +1,49 @@
@@ -4770,9 +5011,9 @@ index 0000000..4f7a425
 +    return {plane.offset, rows ? plane.bytesPerRow : surfaceAlign(rowBytes, 64), bytesPerPixel, 0, 0};
 +}
 +#endif
-diff --git a/root/piano-macos/xiaomipad-8pro-macos-linux/drivers/common/rpmh/Sm8750RpmhVote.h b/root/piano-macos/xiaomipad-8pro-macos-linux/drivers/common/rpmh/Sm8750RpmhVote.h
+diff --git a/drivers/common/rpmh/Sm8750RpmhVote.h b/drivers/common/rpmh/Sm8750RpmhVote.h
 new file mode 100644
-index 0000000..dbd7081
+index 00000000..dbd7081a
 --- /dev/null
 +++ b/drivers/common/rpmh/Sm8750RpmhVote.h
 @@ -0,0 +1,16 @@
@@ -4792,9 +5033,9 @@ index 0000000..dbd7081
 +#ifdef __cplusplus
 +}
 +#endif
-diff --git a/root/piano-macos/xiaomipad-8pro-macos-linux/drivers/common/usbss/UsbssSwitch.h b/root/piano-macos/xiaomipad-8pro-macos-linux/drivers/common/usbss/UsbssSwitch.h
+diff --git a/drivers/common/usbss/UsbssSwitch.h b/drivers/common/usbss/UsbssSwitch.h
 new file mode 100644
-index 0000000..e4c2b0f
+index 00000000..e4c2b0f9
 --- /dev/null
 +++ b/drivers/common/usbss/UsbssSwitch.h
 @@ -0,0 +1,95 @@
@@ -4893,9 +5134,9 @@ index 0000000..e4c2b0f
 +}
 +
 +}  // namespace sm8750usbss
-diff --git a/root/piano-macos/xiaomipad-8pro-macos-linux/drivers/common/usbss/tests/usbss.cpp b/root/piano-macos/xiaomipad-8pro-macos-linux/drivers/common/usbss/tests/usbss.cpp
+diff --git a/drivers/common/usbss/tests/usbss.cpp b/drivers/common/usbss/tests/usbss.cpp
 new file mode 100644
-index 0000000..b1a652f
+index 00000000..b1a652fc
 --- /dev/null
 +++ b/drivers/common/usbss/tests/usbss.cpp
 @@ -0,0 +1,87 @@
@@ -4986,9 +5227,9 @@ index 0000000..b1a652f
 +            }
 +    std::puts("usbss: ok");
 +}
-diff --git a/root/piano-macos/xiaomipad-8pro-macos-linux/drivers/soc/display/NativeGopDisplay/GopExternal.h b/root/piano-macos/xiaomipad-8pro-macos-linux/drivers/soc/display/NativeGopDisplay/GopExternal.h
+diff --git a/drivers/soc/display/NativeGopDisplay/GopExternal.h b/drivers/soc/display/NativeGopDisplay/GopExternal.h
 new file mode 100644
-index 0000000..776e3d9
+index 00000000..776e3d93
 --- /dev/null
 +++ b/drivers/soc/display/NativeGopDisplay/GopExternal.h
 @@ -0,0 +1,64 @@
@@ -5056,9 +5297,9 @@ index 0000000..776e3d9
 +}
 +
 +}  // namespace gopexternal
-diff --git a/root/piano-macos/xiaomipad-8pro-macos-linux/drivers/soc/display/Sm8750Dpu/DpuOutput.h b/root/piano-macos/xiaomipad-8pro-macos-linux/drivers/soc/display/Sm8750Dpu/DpuOutput.h
+diff --git a/drivers/soc/display/Sm8750Dpu/DpuOutput.h b/drivers/soc/display/Sm8750Dpu/DpuOutput.h
 new file mode 100644
-index 0000000..bf63794
+index 00000000..bf637949
 --- /dev/null
 +++ b/drivers/soc/display/Sm8750Dpu/DpuOutput.h
 @@ -0,0 +1,164 @@
@@ -5226,9 +5467,9 @@ index 0000000..bf63794
 +
 +}  // namespace output
 +}  // namespace sm8750dpu
-diff --git a/root/piano-macos/xiaomipad-8pro-macos-linux/drivers/soc/dp/DpOutput.h b/root/piano-macos/xiaomipad-8pro-macos-linux/drivers/soc/dp/DpOutput.h
+diff --git a/drivers/soc/dp/DpOutput.h b/drivers/soc/dp/DpOutput.h
 new file mode 100644
-index 0000000..c298759
+index 00000000..c2987599
 --- /dev/null
 +++ b/drivers/soc/dp/DpOutput.h
 @@ -0,0 +1,232 @@
@@ -5464,9 +5705,9 @@ index 0000000..c298759
 +};
 +
 +}  // namespace sm8750dp
-diff --git a/root/piano-macos/xiaomipad-8pro-macos-linux/drivers/soc/dp/DpSource.h b/root/piano-macos/xiaomipad-8pro-macos-linux/drivers/soc/dp/DpSource.h
+diff --git a/drivers/soc/dp/DpSource.h b/drivers/soc/dp/DpSource.h
 new file mode 100644
-index 0000000..6f81eeb
+index 00000000..6f81eeb9
 --- /dev/null
 +++ b/drivers/soc/dp/DpSource.h
 @@ -0,0 +1,487 @@
@@ -5957,9 +6198,9 @@ index 0000000..6f81eeb
 +};
 +
 +}  // namespace sm8750dp
-diff --git a/root/piano-macos/xiaomipad-8pro-macos-linux/drivers/soc/dp/DpStreamMath.h b/root/piano-macos/xiaomipad-8pro-macos-linux/drivers/soc/dp/DpStreamMath.h
+diff --git a/drivers/soc/dp/DpStreamMath.h b/drivers/soc/dp/DpStreamMath.h
 new file mode 100644
-index 0000000..421a7b5
+index 00000000..421a7b5f
 --- /dev/null
 +++ b/drivers/soc/dp/DpStreamMath.h
 @@ -0,0 +1,215 @@
@@ -6178,9 +6419,9 @@ index 0000000..421a7b5
 +}
 +
 +}  // namespace sm8750dp
-diff --git a/root/piano-macos/xiaomipad-8pro-macos-linux/drivers/soc/usb/host/Sm8750UsbHost/ComboPhy.h b/root/piano-macos/xiaomipad-8pro-macos-linux/drivers/soc/usb/host/Sm8750UsbHost/ComboPhy.h
+diff --git a/drivers/soc/usb/host/Sm8750UsbHost/ComboPhy.h b/drivers/soc/usb/host/Sm8750UsbHost/ComboPhy.h
 new file mode 100644
-index 0000000..3970141
+index 00000000..39701410
 --- /dev/null
 +++ b/drivers/soc/usb/host/Sm8750UsbHost/ComboPhy.h
 @@ -0,0 +1,144 @@
@@ -6328,9 +6569,9 @@ index 0000000..3970141
 +using combophy::kPhyDisplay;
 +using combophy::kPhyUsb3;
 +}  // namespace sm8750usbhost
-diff --git a/root/piano-macos/xiaomipad-8pro-macos-linux/drivers/soc/usb/host/Sm8750UsbHost/ComboPhyTables.h b/root/piano-macos/xiaomipad-8pro-macos-linux/drivers/soc/usb/host/Sm8750UsbHost/ComboPhyTables.h
+diff --git a/drivers/soc/usb/host/Sm8750UsbHost/ComboPhyTables.h b/drivers/soc/usb/host/Sm8750UsbHost/ComboPhyTables.h
 new file mode 100644
-index 0000000..5d41ede
+index 00000000..5d41ede1
 --- /dev/null
 +++ b/drivers/soc/usb/host/Sm8750UsbHost/ComboPhyTables.h
 @@ -0,0 +1,43 @@
@@ -6377,9 +6618,9 @@ index 0000000..5d41ede
 +constexpr uint8_t kUsb3TxPiQecOf[] = {0x21, 0x05};
 +
 +}  // namespace sm8750usbhost
-diff --git a/root/piano-macos/xiaomipad-8pro-macos-linux/drivers/soc/usb/host/Sm8750UsbHost/PortNotification.h b/root/piano-macos/xiaomipad-8pro-macos-linux/drivers/soc/usb/host/Sm8750UsbHost/PortNotification.h
+diff --git a/drivers/soc/usb/host/Sm8750UsbHost/PortNotification.h b/drivers/soc/usb/host/Sm8750UsbHost/PortNotification.h
 new file mode 100644
-index 0000000..92706a3
+index 00000000..92706a30
 --- /dev/null
 +++ b/drivers/soc/usb/host/Sm8750UsbHost/PortNotification.h
 @@ -0,0 +1,86 @@
@@ -6469,9 +6710,9 @@ index 0000000..92706a3
 +
 +}  // namespace dpport
 +}  // namespace sm8750usbhost
-diff --git a/root/piano-macos/xiaomipad-8pro-macos-linux/drivers/soc/usb/host/Sm8750UsbHost/Usbss.cpp b/root/piano-macos/xiaomipad-8pro-macos-linux/drivers/soc/usb/host/Sm8750UsbHost/Usbss.cpp
+diff --git a/drivers/soc/usb/host/Sm8750UsbHost/Usbss.cpp b/drivers/soc/usb/host/Sm8750UsbHost/Usbss.cpp
 new file mode 100644
-index 0000000..9168268
+index 00000000..91682683
 --- /dev/null
 +++ b/drivers/soc/usb/host/Sm8750UsbHost/Usbss.cpp
 @@ -0,0 +1,92 @@
@@ -6567,9 +6808,9 @@ index 0000000..9168268
 +{
 +    return run([=] { return dioRouteAux(aux); });
 +}
-diff --git a/root/piano-macos/xiaomipad-8pro-macos-linux/drivers/soc/usb/host/Sm8750UsbHost/Usbss.h b/root/piano-macos/xiaomipad-8pro-macos-linux/drivers/soc/usb/host/Sm8750UsbHost/Usbss.h
+diff --git a/drivers/soc/usb/host/Sm8750UsbHost/Usbss.h b/drivers/soc/usb/host/Sm8750UsbHost/Usbss.h
 new file mode 100644
-index 0000000..7075e4b
+index 00000000..7075e4bd
 --- /dev/null
 +++ b/drivers/soc/usb/host/Sm8750UsbHost/Usbss.h
 @@ -0,0 +1,8 @@

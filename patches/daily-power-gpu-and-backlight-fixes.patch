@@ -1,0 +1,128 @@
+diff --git a/drivers/board/piano/backlight/Backlight.cpp b/drivers/board/piano/backlight/Backlight.cpp
+index 982d6e8c..bac681d6 100644
+--- a/drivers/board/piano/backlight/Backlight.cpp
++++ b/drivers/board/piano/backlight/Backlight.cpp
+@@ -318,7 +318,7 @@ IOReturn PianoBacklight::request(bool powerRequest, int64_t value, bool sync) {
+     bool powerOn = false;
+     if (powerRequest) powerOn = value != 0;
+     else if (value > 0) code = kPanel[nearest(value > INT32_MAX ? INT32_MAX : uint32_t(value), false)].code;
+-    else if (value == 0) code = 0;
++    else if (value == 0) code = kPanel[kMinLevel].code;
+     else { IOLockUnlock(stateLock); return kIOReturnBadArgument; }
+     const bool needsSync = policy.updateRequest(powerRequest, code, powerOn, sync);
+     if (needsSync && !sync) IOLockWakeup(stateLock, &policy, true);
+diff --git a/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Idle.h b/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Idle.h
+index ed835365..6bb16c61 100644
+--- a/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Idle.h
++++ b/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Idle.h
+@@ -48,7 +48,8 @@ struct A830IdleConfig {
+     uint32_t idleMs=1000;      /* sm8750-gpu-idle-ms: quiet this long -> the idle votes (and slumber) */
+     uint32_t windowMs=250;     /* the DCVS window while the governor idles at the floor */
+     uint8_t ddrLevel=5;        /* sm8750-gpu-idle-ddr: the host DDR bus level while idle (the board computes the default) */
+-    uint32_t railVlvl=0x140;   /* sm8750-gpu-idle-rails: host CX/MX vlvl while idle (0x140 NOM_L1); 0 = keep the rails */
++    uint32_t railVlvl=0x140;   /* sm8750-gpu-idle-rails: host CX vlvl while idle (0x140 NOM_L1); 0 = keep the rails */
++    uint32_t mxVlvl=0x40;      /* sm8750-gpu-idle-mx: host MX vlvl while idle (0x40 LOW_SVS); 0 = keep */
+ };
+ 
+ /* The display scanout's DDR floor: the lowest level of the bus table (kBps, ascending) holding the scanout's read rate (width x height x
+diff --git a/drivers/soc/gpu/Sm8750Gpu/adreno830/Adreno830Start.cpp b/drivers/soc/gpu/Sm8750Gpu/adreno830/Adreno830Start.cpp
+index ae521049..aa1a1a84 100644
+--- a/drivers/soc/gpu/Sm8750Gpu/adreno830/Adreno830Start.cpp
++++ b/drivers/soc/gpu/Sm8750Gpu/adreno830/Adreno830Start.cpp
+@@ -2750,16 +2750,16 @@ int idleVotesDown()
+         rc=applyHostDdrLocked();
+         if(rc!=Sm8750RpmhOk)gHostDdr.baseFloorKbps=prev;
+     }
+-    /* Stage A safety on piano: keep MX at the same rail level (NOM_L1 0x140 default) until MX LOW_SVS 0x40 is hardware-validated. */
+-    if(!rc)rc=Sm8750RpmhHostRailsIdle(&g830.host,gIdle.railVlvl,gIdle.railVlvl);
++    if(!rc)rc=Sm8750RpmhHostRailsIdle(&g830.host,gIdle.mxVlvl,gIdle.railVlvl);
+     return rc;
+ }
+ int idleVotesUp()
+ {
+     const Adreno830Board *b=g830.board;
+-    int rc=Sm8750RpmhHostRails(&g830.host,int(b->knobs.rails));
++    int rc=Sm8750RpmhOk;
+     int ddr=Sm8750RpmhOk;
+     if(!bandwidthVotesActive()) {
++        rc=Sm8750RpmhHostRails(&g830.host,int(b->knobs.rails));
+         const uint32_t prev=gHostDdr.baseFloorKbps;
+         gHostDdr.baseFloorKbps=gIdleDdrFloorKbps;
+         ddr=applyHostDdrLocked();
+@@ -2893,8 +2893,8 @@ IOReturn stageDcvs(Adreno830Device *d,Adreno830Failure *f)
+ #ifdef ADRENO830_MACOS
+     /* SM8750 bin-2 OPPs: align non-touch wake boost with touch boost at 734 MHz (lowest OPP >= 700 MHz)
+      * so keyboard/hotkey animations make the first 120 Hz refresh without falling below touch wake. */
+-    config.wakeBoostKhz=734000;
+-    config.wakeBoostMs=80;
++    config.wakeBoostKhz=gIdle.mode>=1?0u:734000u;
++    config.wakeBoostMs=gIdle.mode>=1?0u:80u;
+     config.touchBoostKhz=734000;
+     if(gIdle.mode>=1)config.idleWindowMs=gIdle.windowMs;
+     gIdleVotes=A830IdleVotes{};gIdleReport=IdleReport{};
+@@ -2911,13 +2911,13 @@ IOReturn stageDcvs(Adreno830Device *d,Adreno830Failure *f)
+             idleEvent(e);
+         }
+     }
++    if(gIdle.mode>=2)Sm8750RpmhHostRailsIdle(&d->host,gIdle.mxVlvl,gIdle.railVlvl);
+     gHostDdr.reset(gIdleDdrFloorKbps);
+     bandwidthStart(d->host.drv2,d->host.res);
+-    /* When the host DDR floor sits below level 7 (e.g. idle_ddr_level=5 = 6.67 GB/s shared with 3.3-4.3 GB/s
+-     * 120 Hz DPU scanout), hold active GMU DDR votes at least at level 7 (10.69 GB/s) so 160-660 MHz OPPs
+-     * are not bandwidth-starved; A830Dcvs drops it once idle_ sets after idleMs (64 ms). */
++    const uint32_t lv6=adreno830_ddr_kbps(6u);
+     const uint32_t activeBusFloorKbps=adreno830_ddr_kbps(7u);
+-    if(activeBusFloorKbps && config.hostFloorKbps<activeBusFloorKbps)config.activeBusFloor=7u;
++    if(lv6>=7500000u && config.hostFloorKbps<lv6)config.activeBusFloor=6u;
++    else if(activeBusFloorKbps && config.hostFloorKbps<activeBusFloorKbps)config.activeBusFloor=7u;
+     A830DcvsOps ops={nullptr,dcvsPerfVote,dcvsHostDdr,dcvsPollFaults,dcvsMemoryRow,dcvsQueueRow,
+                            gIdle.mode>=2?dcvsIdleTick:nullptr};
+ #else
+diff --git a/drivers/soc/gpu/Sm8750Gpu/board/Sm8750Gpu.cpp b/drivers/soc/gpu/Sm8750Gpu/board/Sm8750Gpu.cpp
+index 345c082c..4c4d6495 100644
+--- a/drivers/soc/gpu/Sm8750Gpu/board/Sm8750Gpu.cpp
++++ b/drivers/soc/gpu/Sm8750Gpu/board/Sm8750Gpu.cpp
+@@ -607,10 +607,11 @@ extern "C" void adreno830_board_idle(A830IdleConfig *config)
+   if (!config) return;
+   config->mode = uint8_t(bootArg("sm8750-gpu-idle", 1) > 2 ? 2 : bootArg("sm8750-gpu-idle", 1));
+   // 4 s quiet window avoids slumber/wake churn between interactive taps while still slumbering before idle_power's 5 s settle (A830Idle.h).
+-  const uint32_t ms = bootArg("sm8750-gpu-idle-ms", 4000);
++  const uint32_t ms = bootArg("sm8750-gpu-idle-ms", 1000);
+   config->idleMs = ms < 100 ? 100 : ms > 60000 ? 60000 : ms;
+   config->slumber = bootArg("sm8750-gpu-idle-slumber", 1) != 0;
+   config->railVlvl = bootArg("sm8750-gpu-idle-rails", 0x140);
++  config->mxVlvl = bootArg("sm8750-gpu-idle-mx", 0x40);
+   // The scanout: the GOP framebuffer the panel reads from DDR at ABL's 120 Hz (NativeGopDisplay copies frames into it).
+   const Adreno830Board *board = sm8750_a830_board();
+   PE_Video video = {};
+@@ -625,9 +626,9 @@ extern "C" void adreno830_board_idle(A830IdleConfig *config)
+   config->ddrLevel = floor;
+   gDisplayFloorLevel = floor;   // the system suspend's display floor too (A830Suspend.h)
+   gpuLine("idle: sm8750-gpu-idle=%u (slumber %u, after %u ms); idle DDR level %u (%u MB/s; %ux%u scanout %u MB/s at 120 Hz), "
+-          "rails vlvl %#x", config->mode, config->mode >= 2 && config->slumber ? 1u : 0u, config->idleMs, floor,
++          "rails cx %#x mx %#x", config->mode, config->mode >= 2 && config->slumber ? 1u : 0u, config->idleMs, floor,
+           board && board->ddr_kbps && floor < board->ddr_levels ? board->ddr_kbps[floor] / 1000 : 0, width, height, scanout / 1000,
+-          config->railVlvl);
++          config->railVlvl, config->mxVlvl);
+ }
+ 
+ extern "C" void adreno830_board_idle_event(const A830IdleEvent *e)
+diff --git a/drivers/soc/power/PianoPower.cpp b/drivers/soc/power/PianoPower.cpp
+index 368d847b..cfedfbf7 100644
+--- a/drivers/soc/power/PianoPower.cpp
++++ b/drivers/soc/power/PianoPower.cpp
+@@ -1761,8 +1768,13 @@ static void worker(void *, wait_result_t) {
+         if (!runtime.count && !runtime.wake && !runtime.lifecycle.exitRequested()) {
+             const bool sleepWantLoop = runtime.sleepHandover;
+             uint64_t deadline;
+-            unsigned delay = !ready ? 1000 : session.contract.stage != Sm8750ContractIdle ? 100 : 1000;
++            const bool unpluggedIdle = ready && session.contract.stage == Sm8750ContractIdle &&
++                                       !session.model.online && !session.pd &&
++                                       !control.dirty() && !mcaPump.active() && !sleepWantLoop;
++            unsigned delay = !ready ? 1000 : session.contract.stage != Sm8750ContractIdle ? 100 : unpluggedIdle ? 5000 : 1000;
+ #if PIANO_POWER_USE_BQ27Z561
++            if (unpluggedIdle && directGaugeRefresh > now && directGaugeRefresh - now < delay)
++                delay = unsigned(directGaugeRefresh - now);
+             // Local supervision bound: reuse the worker's 250 ms cadence
+             // to check health and both thermistors four times per second.
+             // This does not run the pump or extend a 1 s write permit.

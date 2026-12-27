@@ -216,7 +216,7 @@ index 5220626c..3306c01c 100644
  
  #ifdef __cplusplus
 diff --git a/userland/osk/build.py b/userland/osk/build.py
-index f9e95fe6..f1d6668d 100644
+index f9e95fe6..65cdf08b 100644
 --- a/userland/osk/build.py
 +++ b/userland/osk/build.py
 @@ -1,6 +1,6 @@
@@ -227,7 +227,7 @@ index f9e95fe6..f1d6668d 100644
  import os
  from pathlib import Path
  import plistlib
-@@ -8,33 +8,61 @@ import shutil
+@@ -8,33 +8,70 @@ import shutil
  import subprocess
  import sys
  
@@ -302,6 +302,15 @@ index f9e95fe6..f1d6668d 100644
 +        strings.parent.mkdir(parents=True)
 +        strings.write_bytes(plistlib.dumps({'CFBundleDisplayName': title, 'CFBundleName': title}))
 +    sign(app, 'com.apple.developer.hid.virtual.device')
++
++    liquid_src = source.parent / 'liquid-keyboard'
++    if liquid_src.is_dir():
++        liquid_dst = app / 'Contents/Resources/piano-liquid-keyboard'
++        shutil.rmtree(liquid_dst, ignore_errors=True)
++        shutil.copytree(liquid_src, liquid_dst)
++        installer = liquid_dst / 'build-and-install.sh'
++        if installer.exists():
++            installer.chmod(0o755)
 +
  
  if __name__ == '__main__':
@@ -932,9 +941,9 @@ index 6047c299..4950d4be 100644
      std::puts("osk policy PASS");
      return 0;
  }
-diff --git a/root/piano-macos/xiaomipad-8pro-macos-linux/drivers/common/include/Sm8750BoardServices.h b/root/piano-macos/xiaomipad-8pro-macos-linux/drivers/common/include/Sm8750BoardServices.h
+diff --git a/drivers/common/include/Sm8750BoardServices.h b/drivers/common/include/Sm8750BoardServices.h
 new file mode 100644
-index 0000000..d7a8766
+index 00000000..d7a8766b
 --- /dev/null
 +++ b/drivers/common/include/Sm8750BoardServices.h
 @@ -0,0 +1,11 @@
@@ -949,9 +958,9 @@ index 0000000..d7a8766
 +#define SM8750_KEYBOARD_SERVICE "sm8750-keyboard"
 +
 +#endif
-diff --git a/root/piano-macos/xiaomipad-8pro-macos-linux/drivers/common/include/TouchRotation.h b/root/piano-macos/xiaomipad-8pro-macos-linux/drivers/common/include/TouchRotation.h
+diff --git a/drivers/common/include/TouchRotation.h b/drivers/common/include/TouchRotation.h
 new file mode 100644
-index 0000000..1b72aa5
+index 00000000..1b72aa51
 --- /dev/null
 +++ b/drivers/common/include/TouchRotation.h
 @@ -0,0 +1,136 @@
@@ -1091,12 +1100,12 @@ index 0000000..1b72aa5
 +}
 +#endif
 +#endif
-diff --git a/root/piano-macos/xiaomipad-8pro-macos-linux/userland/osk/TouchKeyboard.m b/root/piano-macos/xiaomipad-8pro-macos-linux/userland/osk/TouchKeyboard.m
+diff --git a/userland/osk/TouchKeyboard.m b/userland/osk/TouchKeyboard.m
 new file mode 100644
-index 0000000..0535528
+index 00000000..bec8d4ca
 --- /dev/null
 +++ b/userland/osk/TouchKeyboard.m
-@@ -0,0 +1,494 @@
+@@ -0,0 +1,516 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +// The desktop's on-screen keyboard. The system runs it as an input method of the palette kind, which works beside the user's own
 +// input method and hears whenever the focus enters or leaves a client: it rises where text can go, and types as a HID keyboard.
@@ -1255,15 +1264,21 @@ index 0000000..0535528
 +- (void)drawRect:(NSRect)dirty {
 +    const float width = (float)self.bounds.size.width, height = (float)self.bounds.size.height;
 +    const CGFloat unit = height / kTouchRows;
-+    [NSColor.unemphasizedSelectedContentBackgroundColor setFill];
-+    NSRectFill(dirty);
 +    for (unsigned key = 0; key < kTouchKeyCount; ++key) {
 +        const TouchRect r = touch_rect(key, width, height);
-+        const NSRect cap = NSInsetRect(NSMakeRect(r.x, r.y, r.w, r.h), unit * 0.05, unit * 0.05);
++        const NSRect cap = NSInsetRect(NSMakeRect(r.x, r.y, r.w, r.h), unit * 0.055, unit * 0.055);
 +        if (!NSIntersectsRect(cap, dirty)) continue;
 +        const BOOL on = [keyboard isOn:key];
-+        [on ? NSColor.controlAccentColor : NSColor.controlColor setFill];
-+        [[NSBezierPath bezierPathWithRoundedRect:cap xRadius:unit * 0.12 yRadius:unit * 0.12] fill];
++        const BOOL special = kTouchKeys[key].name != NULL && kTouchKeys[key].usage != kTouchSpace;
++        NSColor *fill = on ? NSColor.controlAccentColor
++                           : special ? [NSColor.controlColor colorWithAlphaComponent:0.52]
++                                     : [NSColor.controlBackgroundColor colorWithAlphaComponent:0.78];
++        [fill setFill];
++        NSBezierPath *path = [NSBezierPath bezierPathWithRoundedRect:cap xRadius:unit * 0.15 yRadius:unit * 0.15];
++        [path fill];
++        [[NSColor.separatorColor colorWithAlphaComponent:0.35] setStroke];
++        path.lineWidth = 0.75;
++        [path stroke];
 +        if (kTouchKeys[key].usage == kTouchSpace) continue;
 +
 +        NSColor *ink = on ? NSColor.alternateSelectedControlTextColor : NSColor.controlTextColor;
@@ -1292,6 +1307,7 @@ index 0000000..0535528
 +    id elsewhere;
 +    TouchState state;
 +    NSTimeInterval since[kTouchKeyCount];
++    NSTimeInterval lastLift[kTouchKeyCount];
 +    BOOL capsLock;
 +    NSArray<NSString *> *legends;
 +
@@ -1320,8 +1336,19 @@ index 0000000..0535528
 +    panel.opaque = NO;
 +    panel.backgroundColor = NSColor.clearColor;
 +    panel.contentView.wantsLayer = YES;
-+    keys = [[KeyView alloc] initWithFrame:panel.contentView.bounds];
-+    [panel.contentView addSubview:keys];
++    NSVisualEffectView *glass = [[NSVisualEffectView alloc] initWithFrame:panel.contentView.bounds];
++    glass.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
++    glass.material = NSVisualEffectMaterialHUDWindow;
++    glass.blendingMode = NSVisualEffectBlendingModeBehindWindow;
++    glass.state = NSVisualEffectStateActive;
++    glass.wantsLayer = YES;
++    glass.layer.cornerRadius = 14.0;
++    glass.layer.masksToBounds = YES;
++    glass.layer.borderWidth = 0.5;
++    glass.layer.borderColor = [NSColor.separatorColor colorWithAlphaComponent:0.35].CGColor;
++    [panel.contentView addSubview:glass];
++    keys = [[KeyView alloc] initWithFrame:glass.bounds];
++    [glass addSubview:keys];
 +
 +    NSString *name = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleDisplayName"];
 +    item = [NSStatusBar.systemStatusBar statusItemWithLength:NSSquareStatusItemLength];
@@ -1387,14 +1414,17 @@ index 0000000..0535528
 +}
 +
 +- (void)press:(unsigned)key at:(NSTimeInterval)time {
++    const uint8_t usage = kTouchKeys[key].usage;
++    if ((usage == 0x2a || usage == 0x28) && lastLift[key] > 0 && time - lastLift[key] < 0.045) return;
 +    since[key] = time;
-+    if (kTouchKeys[key].usage == kTouchHide) return;
++    if (usage == kTouchHide) return;
 +    const uint8_t before = state.now.modifiers;
 +    [self send:touch_down(&state, key)];
 +    [self redraw:key from:before];
 +}
 +
 +- (void)lift:(unsigned)key at:(NSTimeInterval)time {
++    lastLift[key] = time;
 +    const NSTimeInterval held = time - since[key];
 +    if (kTouchKeys[key].usage == kTouchHide) {
 +        choice = kLower;
@@ -1513,7 +1543,8 @@ index 0000000..0535528
 +    NSScreen *screen = nil;
 +    for (NSScreen *s in NSScreen.screens)
 +        if (CGDisplayIsBuiltin([s.deviceDescription[@"NSScreenNumber"] unsignedIntValue])) screen = s;
-+    const BOOL raise = screen && !locked && (choice == kNoChoice ? takesText : choice == kRaise);
++    const BOOL liquidActive = [NSRunningApplication runningApplicationsWithBundleIdentifier:@"org.piano.liquidkeyboard"].count > 0;
++    const BOOL raise = !liquidActive && screen && !locked && (choice == kNoChoice ? takesText : choice == kRaise);
 +    if (raise) {
 +        NSRect place = screen.frame;
 +        place.size.height = touch_height((float)place.size.width, (float)place.size.height);
@@ -1591,9 +1622,9 @@ index 0000000..0535528
 +        [NSApp run];
 +    }
 +}
-diff --git a/root/piano-macos/xiaomipad-8pro-macos-linux/userland/osk/TouchKeys.h b/root/piano-macos/xiaomipad-8pro-macos-linux/userland/osk/TouchKeys.h
+diff --git a/userland/osk/TouchKeys.h b/userland/osk/TouchKeys.h
 new file mode 100644
-index 0000000..6dd6f79
+index 00000000..6dd6f79b
 --- /dev/null
 +++ b/userland/osk/TouchKeys.h
 @@ -0,0 +1,204 @@

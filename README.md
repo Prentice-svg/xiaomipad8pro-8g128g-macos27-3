@@ -47,9 +47,18 @@
    - 相比 TCP Socket 转发，直接通过标准输入输出管道桥接 Windows `COM` 口（`1d6b:0104`），配合 256 KiB 分块 `gzip` 传输与 `usbser.sys` 自动重试，在写入/校验 `20.87 GiB` `disk.sparse` 及回读 `boot_a` 时零断连完成。
 7. **原生触摸屏软键盘与屏蔽更新弹窗（`patches/port-v016-touch-osk-and-no-update-nag.patch`）**：
    - 移植自 `onepluspad-2pro-macos` `v0.16.0`：`PianoTouchKeyboard.app` / `piano-osk` 监听原生触摸输入并在点击文本框时自动弹出，同时禁用 `com.apple.SoftwareUpdateNotificationManager` 更新弹窗。
-8. **Type-C DisplayPort 外接显示器完整支持与流畅度优化（`patches/port-v016-usbc-dp-external-display.patch`）**：
+8. **Type-C DisplayPort 外接显示器完整支持与高刷/诊断增强（`patches/port-v016-usbc-dp-external-display.patch`）**：
    - 适配小米平板 8 Pro 的 **`DIO4485`** SBU 多路复用器（`i2c3` GPIO 44/45，地址 `0x42`）、`ComboPhy`（`ldog3` 1200 mV / `ldod2` 880 mV）、`Sm8750Dp`、`Sm8750Dpu` 双输出与共享 SPI 83 VSync、`NativeGopDisplayExternal`。
-   - 实机修复外接输出尺寸校验/关中断 `IOLog` 恐慌及 Type-C 拔线回退 `UTMI-as-PIPE` 时钟问题；并开启小米 8 Pro 内屏 **2 管道 QSEED 硬件缩放**（镜像/缩放不再退回 CPU 软拷贝）与外接显示器 **≥ 60 Hz 默认模式优选**。
+   - 实机修复外接输出尺寸校验/关中断 `IOLog` 恐慌及 Type-C 拔线回退 `UTMI-as-PIPE` 时钟问题；开启小米 8 Pro 内屏 **2 管道 QSEED 硬件缩放**与外接显示器 **≥ 60 Hz 默认模式优选**。
+   - 扩展 `DpEdid.h` 时序表（`1080p@120/100Hz`、`4K@50Hz`、`4096×2160@60Hz`、`720p@60/120Hz`、Base EDID Standard Timings 与非致命 `kMaxModes=64`），并补齐 `Sm8750Dp` / `Sm8750UsbHost` 的 DPCD、HBR3、Pin Assignment 与 EDID 诊断日志。
+   - 借鉴 `onepluspad-2pro-macos` `v0.17.0` 为 `Sm8750Dpu` 加入静态画面硬件 **AVR 自动降刷（`120 Hz -> 60 Hz`）**（`sm8750-dpu-still-hz=0` 可关闭）。
+9. **日用功耗优化与亮度防全黑修复（`patches/daily-power-gpu-and-backlight-fixes.patch`）**：
+   - 借鉴一加平板 2 Pro `v0.16.0` / `v0.17.0`：在 `Sm8750Gpu` 中关闭非输入类光标/后台 `wakeBoost`、将 `sm8750-gpu-idle-ms` 缩短为 `1000 ms`、S10 与空闲期将宿主机 `MX`/`CX` 电源轨压低至 `0x40`/`0x140` 并避免 GMU 唤醒顶回 `TURBO_L3`。
+   - 借鉴 OPPO Pad Mini `#130`：未插电且空闲时将 `PianoPower` 主循环等待放宽至 `5000 ms` 减少唤醒。
+   - 借鉴一加 `v0.17.0`：修复 `PianoBacklight` 亮度滑块拖到 0 时屏幕全黑的问题，改为保留最低可见档位。
+10. **OPPO Pad Mini 液态玻璃虚拟键盘移植与内置键盘升级（`userland/liquid-keyboard/`、`patches/port-v016-touch-osk-and-no-update-nag.patch`）**：
+    - 移植 `GuangYiDing/OPPO-Pad-Mini-macOS-Release`（`BSD-2-Clause-Patent`）的 Liquid Glass 液态玻璃多点触控虚拟键盘至 `userland/liquid-keyboard/`，对接小米平板 8 Pro 原生 `IOHIDUserDevice` 免弹窗通道，随 `BOOT.BIN` 打包并在平板 macOS 上执行 `build-and-install.sh` 即可本机编译安装。
+    - 同时将内置 `PianoTouchKeyboard.app` 升级为 `NSVisualEffectView` 毛玻璃 UI，加入 Backspace/Return 45 ms 防抖，并在检测到 `PianoLiquidKeyboard.app` 运行时自动退避。
 
 ---
 
@@ -73,9 +82,12 @@
 │   ├── fix-ucsi-transient-notify-flap.patch       # 抑制 PianoPower 瞬态 UCSI fresh 0<->1 抖动
 │   ├── board-piano-slot-a-vm-bootsys.patch        # OS4.0.6.0 Slot A vm-bootsys GUID 互换适配
 │   ├── port-v016-touch-osk-and-no-update-nag.patch # 移植 v0.16.0 原生触摸软键盘与屏蔽更新弹窗
-│   ├── port-v016-usbc-dp-external-display.patch   # 移植 v0.16.0 Type-C DP 外接显示、2 管道 QSEED 与 60Hz 优选
+│   ├── port-v016-usbc-dp-external-display.patch   # 移植 v0.16.0 Type-C DP 外接显示、AVR 降刷与诊断日志
+│   ├── daily-power-gpu-and-backlight-fixes.patch  # 日用功耗优化 (GPU/电源轨/空载轮询) 与亮度滑块防全黑
 │   ├── wsl2-preflight-seccomp.patch               # (参考) 旧版 WSL2 seccomp 兼容补丁
 │   └── arm64-parse-piano-reset-to-as-string.patch # (参考) 旧版 boot-args 字符串解析补丁
+├── userland/
+│   └── liquid-keyboard/                    # 移植自 OPPO Pad Mini 的 Liquid Glass 虚拟键盘源码与安装脚本
 └── scripts/
     ├── win-stdio-com-bridge.py             # Windows 侧 USB 串口 (1d6b:0104) stdio 桥接器
     ├── wsl-install-wrapper.py              # WSL2 侧安装/恢复包装器（含分块下载与重试）

@@ -1,0 +1,11 @@
+diff --git a/drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp b/drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp
+--- a/drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp
++++ b/drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp
+@@ -1850,5 +1850,6 @@
+     req.output = fOutput;
+     req.op = kSm8750DpuVsyncActivity;
+-    req.idleFrames = 0;   // Sm8750Dpu's off delay
++    // 100 ms at piano's 120 Hz: longer than a 24 fps frame. Keep DP on its original IRQ policy.
++    req.idleFrames = isExternal() ? 0u : 12u;
+     if (dpu->callPlatformFunction(fDpuVsyncSymbol, false, &req, nullptr, nullptr, nullptr) == kIOReturnSuccess)
+         fHwVsyncLive = req.irqLive && (!isExternal() || fPlugged);
