@@ -67,6 +67,7 @@
 ```text
 .
 ├── README.md
+├── TODO.md                                 # 后续优化与跨项目移植路线图 (P0-P3)
 ├── LICENSE
 ├── .gitignore
 ├── docs/
@@ -107,3 +108,4 @@
 2. [02-8g128g-partition-and-build.md](docs/02-8g128g-partition-and-build.md) — 准备输入文件、做 8GB 零写入探测、应用补丁并编译 `bundle-android-macos`。
 3. [03-dualboot-install-and-pitfalls.md](docs/03-dualboot-install-and-pitfalls.md) — 迁移 Slot A、双份备份原厂镜像、执行分区刷写、处理 `SDAM2` 问题与刷入 `boot_a`。
 4. [04-post-install-backup-and-cleanup.md](docs/04-post-install-backup-and-cleanup.md) — 打包救砖压缩包与实机双系统验收。
+5. [TODO.md](TODO.md) — 后续待验证项、择优移植功能（一加 / OPPO / UniXNU）与 Mac mini M4 适配路线图。
