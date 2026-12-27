@@ -1,0 +1,82 @@
+diff --git a/drivers/soc/usb/Sm8750Dwc3/Sm8750Dwc3.cpp b/drivers/soc/usb/Sm8750Dwc3/Sm8750Dwc3.cpp
+index 83cec44b..7c9e1b26 100644
+--- a/drivers/soc/usb/Sm8750Dwc3/Sm8750Dwc3.cpp
++++ b/drivers/soc/usb/Sm8750Dwc3/Sm8750Dwc3.cpp
+@@ -2886,7 +2886,13 @@ bool Sm8750Dwc3::start(IOService *provider)
+   gSleepLock = IOLockAlloc();   // the sleep guard: QSCRATCH writes (the takeover, a monitor poke) and setPowerState
+   gHandoffLock = IOLockAlloc();
+   gSleep = UsbSleep();   // CPU suspend cannot preserve a live host USB session
+-  if (!gLock || !gSleepLock || !gHandoffLock) return false;
++  if (!gLock || !gSleepLock || !gHandoffLock) {
++    if (gLock) { IOLockFree(gLock); gLock = nullptr; }
++    if (gSleepLock) { IOLockFree(gSleepLock); gSleepLock = nullptr; }
++    if (gHandoffLock) { IOLockFree(gHandoffLock); gHandoffLock = nullptr; }
++    gSelf = nullptr;
++    return false;
++  }
+   stage(1, "probe: GCC and TCSR (read only)");
+   if (!probeClocks()) { stage(-1, "probe: GCC map"); return true; }
+   if (gCoreClocked) {
+diff --git a/tools/installer/layout.py b/tools/installer/layout.py
+index 2ad9d9d9..74fdbf4e 100644
+--- a/tools/installer/layout.py
++++ b/tools/installer/layout.py
+@@ -32,8 +32,8 @@ GIB = 1024 ** 3
+ ALIGN = CFG['alignment_bytes'] // SECTOR
+ PROTECTED_COUNT = len(CFG['protected'])
+ USERDATA_NUMBER = PROTECTED_COUNT + 1
+-MIN_DISK_SECTORS = 180 * GIB // SECTOR
+-DISK_PRESETS = {256: 60817408, 512: CFG['disk_sectors']}
++MIN_DISK_SECTORS = 100 * GIB // SECTOR
++DISK_PRESETS = {128: 30830592, 256: 60817408, 512: CFG['disk_sectors']}
+ APFS = '7C3457EF-0000-11AA-AA11-00306543ECAC'
+ EFI = 'C12A7328-F81F-11D2-BA4B-00A0C93EC93B'
+ LINUX = '0FC63DAF-8483-4772-8E79-3D69D8477DE4'
+@@ -118,15 +118,44 @@ def parse(text):
+     return Table(sectors, last, guid, parts)
+ 
+ 
++def _protected_ab_pairs():
++    """Return protected _a/_b pairs whose GPT type GUIDs differ."""
++    by_name = {fixed['name']: fixed for fixed in CFG['protected']}
++    pairs = {}
++    for name, fixed_a in by_name.items():
++        if name.endswith('_a'):
++            fixed_b = by_name.get(name[:-2] + '_b')
++            if fixed_b is not None and fixed_a['type'] != fixed_b['type']:
++                pairs[name[:-2]] = (fixed_a, fixed_b)
++    return pairs
++
++
+ def validate(table):
+     need(table.sectors >= MIN_DISK_SECTORS and table.last == table.sectors - 6,
+-         'Only supported UFS disk geometries (>= 256 GB) are accepted')
++         'Only supported UFS disk geometries (>= 128 GB) are accepted')
+     need([p.number for p in table.parts] == list(range(1, len(table.parts) + 1)), 'Unexpected partition numbering')
+     need(len({p.name for p in table.parts}) == len(table.parts), 'Duplicate partition names')
++    protected_by_name = {}
+     for part, fixed in zip(table.parts, CFG['protected']):
+-        need((part.number, part.first, part.last, part.name, part.kind) ==
+-             (fixed['number'], fixed['first'], fixed['last'], fixed['name'], fixed['type']),
++        need((part.number, part.first, part.last, part.name) ==
++             (fixed['number'], fixed['first'], fixed['last'], fixed['name']),
+              f'Protected partition {part.number} differs from the supported layout')
++        protected_by_name[part.name] = part
++    # Qualcomm bootctrl swaps active/inactive Type GUIDs across protected _a/_b pairs on OTA slot switches.
++    paired = set()
++    for _, (fixed_a, fixed_b) in _protected_ab_pairs().items():
++        name_a, name_b = fixed_a['name'], fixed_b['name']
++        if name_a in protected_by_name and name_b in protected_by_name:
++            pair = (protected_by_name[name_a].kind, protected_by_name[name_b].kind)
++            expected = (fixed_a['type'], fixed_b['type'])
++            swapped = (fixed_b['type'], fixed_a['type'])
++            need(pair in (expected, swapped),
++                 f'Protected partition pair {name_a}/{name_b} differs from the supported layout')
++            paired.update((name_a, name_b))
++    for part, fixed in zip(table.parts, CFG['protected']):
++        if part.name not in paired:
++            need(part.kind == fixed['type'],
++                 f'Protected partition {part.number} differs from the supported layout')
+     need(len(table.parts) >= USERDATA_NUMBER, 'Missing userdata')
+     data = table.part('userdata')
+     need(data.number == USERDATA_NUMBER and data.first == CFG['userdata_first_lba'] and data.kind == ANDROID,

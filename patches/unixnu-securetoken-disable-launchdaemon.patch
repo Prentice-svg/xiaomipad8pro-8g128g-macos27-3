@@ -1,0 +1,40 @@
+diff --git a/tools/build-support/desktop.py b/tools/build-support/desktop.py
+index ec44fb06..a867b054 100644
+--- a/tools/build-support/desktop.py
++++ b/tools/build-support/desktop.py
+@@ -41,6 +41,7 @@ RELOCATED = (
+     ('usr/local/libexec/', 'opt/piano/libexec/', False),
+     ('Library/PrivilegedHelperTools/', 'opt/piano/libexec/', False),
+     ('Applications/', 'opt/piano/Applications/', True),
++    ('Library/Input Methods/', 'opt/piano/Applications/', True),
+     ('Library/LaunchDaemons/', 'System/Library/LaunchDaemons/', False),
+     ('Library/LaunchAgents/', 'System/Library/LaunchAgents/', False),
+     ('Library/Displays/', 'opt/piano/share/Displays/', True),
+@@ -61,13 +62,13 @@ def relocate(files, work):
+                 moved['/' + item['path']] = '/' + target
+                 if link:
+                     # An application bundle is one entry: the bundle directory.
+-                    parts = 2 if old == 'Applications/' else None
++                    parts = old.count('/') + 1 if new == 'opt/piano/Applications/' else None
+                     head = '/'.join(item['path'].split('/')[:parts])
+                     links[head] = new + head[len(old):]
+                 item['path'] = target
+                 break
+-    if any(any(c in path for c in ' \t\n') for path in links):
+-        raise ValueError('relocated paths must not contain white space')
++    if any(any(c in path for c in '\t\n') for path in links):
++        raise ValueError('relocated paths must not contain a tab or a line break')
+     staging = work / 'relocated'
+     for index, item in enumerate(files):
+         if item['volume'] != 'Project':
+@@ -202,6 +203,10 @@ def desktop_recipe(output, recipe, work, development=False, inputs=None):
+     add(PROJECT / 'image/org.piano.project-links.plist', 'System/Library/LaunchDaemons/org.piano.project-links.plist')
+     add(PROJECT / 'image/piano-persist.sh', 'opt/piano/libexec/piano-persist', mode=0o755)
+     add(PROJECT / 'image/org.piano.persist.plist', 'System/Library/LaunchDaemons/org.piano.persist.plist')
++    add(PROJECT / 'image/piano-securetoken-disable.sh', 'opt/piano/libexec/piano-securetoken-disable', mode=0o755)
++    add(PROJECT / 'image/org.piano.securetoken-disable.plist', 'System/Library/LaunchDaemons/org.piano.securetoken-disable.plist')
++    add(PROJECT / 'userland/piano-tools/piano-boot-update.sh', 'usr/local/bin/piano-boot-update', mode=0o755)
++    add(PROJECT / 'userland/piano-tools/piano-verify.sh', 'usr/local/bin/piano-verify', mode=0o755)
+     add(PROJECT / 'image/org.piano.boot-healthy.plist', 'System/Library/LaunchAgents/org.piano.boot-healthy.plist')
+     # /private/etc is the administrator's: this one line stays in the Data volume and only starts the image's script.
+     add(PROJECT / 'image/desktop-rc.sh', 'private/etc/rc.server', 'Data', mode=0o755)

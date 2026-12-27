@@ -1,0 +1,47 @@
+diff --git a/image/apfs_vm.py b/image/apfs_vm.py
+index a099dde8..582e825c 100644
+--- a/image/apfs_vm.py
++++ b/image/apfs_vm.py
+@@ -185,7 +185,14 @@ def job(tools, name, script, disks, log, memory_mib=4096, cpus=4, timeout=7200,
+     """
+     work = tools.work.parent
+     image = initramfs(tools, script, work / f'{name}.initramfs', binaries)
+-    command = ['qemu-system-x86_64', '-enable-kvm', '-cpu', 'host', '-m', str(memory_mib), '-smp', str(cpus),
++    use_kvm = os.access('/dev/kvm', os.R_OK | os.W_OK) and os.environ.get('PIANO_QEMU_TCG') != '1'
++    if use_kvm:
++        accel = ['-enable-kvm', '-cpu', 'host']
++    else:
++        accel = ['-accel', 'tcg,thread=multi', '-cpu', 'max']
++        timeout = max(timeout, 14400)
++        print(f'helper {name}: /dev/kvm unavailable, falling back to QEMU TCG (slower)', flush=True)
++    command = ['qemu-system-x86_64', *accel, '-m', str(memory_mib), '-smp', str(cpus),
+                '-kernel', tools.kernel(), '-initrd', image, '-append', 'console=ttyS0 panic=-1 loglevel=3',
+                '-nographic', '-no-reboot', '-nodefaults', '-serial', 'stdio']
+     for index, (path, writable) in enumerate(disks):
+diff --git a/tools/build-support/preflight.py b/tools/build-support/preflight.py
+index dd31a9cd..a9370737 100644
+--- a/tools/build-support/preflight.py
++++ b/tools/build-support/preflight.py
+@@ -102,11 +102,17 @@ def check(output, inputs, pin, digest):
+         problems.append('host: libelf.so.1 not found (objtool of the pinned helper kernel headers; '
+                         'Debian/Ubuntu package libelf1t64 or libelf1)')
+     if not os.access('/dev/kvm', os.R_OK | os.W_OK):
+-        problems.append('host: /dev/kvm is missing or not readable and writable by this user (APFS helper VM; '
+-                        'enable virtualization and add the user to the kvm group)')
+-    if (os.cpu_count() or 0) < 8:
+-        problems.append(f'host: the RAM installer and bundle containers request 8 CPUs '
+-                        f'(docker run --cpus 8) and Docker refuses more than this host has ({os.cpu_count()})')
++        if os.environ.get('PIANO_REQUIRE_KVM') == '1':
++            problems.append('host: /dev/kvm is missing or not readable and writable by this user (APFS helper VM; '
++                            'enable virtualization and add the user to the kvm group)')
++        else:
++            print('preflight warning: /dev/kvm unavailable; APFS helper VM will fall back to QEMU TCG '
++                  'software emulation (Mac mini M4 / OrbStack mode)', file=sys.stderr)
++    if (os.cpu_count() or 0) < 2:
++        problems.append(f'host: at least 2 CPUs are required (detected {os.cpu_count()})')
++    elif (os.cpu_count() or 0) < 8:
++        print(f'preflight warning: host has {os.cpu_count()} CPUs (< 8); build will clamp --cpus dynamically',
++              file=sys.stderr)
+ 
+     downloads = apple_members(output, inputs, pin)
+     if downloads:
